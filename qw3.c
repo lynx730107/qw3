@@ -19741,6 +19741,125 @@ static int qw3_session_argmax_with_repetition(qw3_session *s,
     return best;
 }
 
+static int sample_from_logits_fast(const float *logits, int vocab,
+                                   const unsigned char *seen,
+                                   float repeat_penalty,
+                                   float temperature, int top_k,
+                                   float top_p, float min_p,
+                                   uint64_t *rng) {
+    if (!logits || vocab <= 0 || !rng) return -1;
+    const bool apply_rep = (seen != NULL && repeat_penalty > 1.0f);
+    const float inv_temp = 1.0f / temperature;
+
+    float max_logit = (apply_rep && seen[0])
+        ? sample_apply_repeat_penalty(logits[0], repeat_penalty)
+        : logits[0];
+    int max_id = 0;
+    for (int i = 1; i < vocab; i++) {
+        float v = logits[i];
+        if (apply_rep && seen[i]) v = sample_apply_repeat_penalty(v, repeat_penalty);
+        if (v > max_logit) {
+            max_logit = v;
+            max_id = i;
+        }
+    }
+
+    if (top_k >= vocab && top_p >= 1.0f && min_p <= 0.0f) {
+        const float cutoff = max_logit - 25.0f * temperature;
+        double sum = 0.0;
+        for (int i = 0; i < vocab; i++) {
+            float v = logits[i];
+            if (apply_rep && seen[i]) v = sample_apply_repeat_penalty(v, repeat_penalty);
+            if (v >= cutoff) sum += (double)expf((v - max_logit) * inv_temp);
+        }
+        if (sum <= 0.0) return max_id;
+        double r = (double)sample_rng_float(rng) * sum;
+        double cdf = 0.0;
+        int last_id = max_id;
+        for (int i = 0; i < vocab; i++) {
+            float v = logits[i];
+            if (apply_rep && seen[i]) v = sample_apply_repeat_penalty(v, repeat_penalty);
+            if (v >= cutoff) {
+                cdf += (double)expf((v - max_logit) * inv_temp);
+                last_id = i;
+                if (r <= cdf) return i;
+            }
+        }
+        return last_id;
+    }
+
+    if (top_k > 0 && top_k <= 256 && top_k < vocab) {
+        qw3_sample_item heap[256];
+        int hlen = 0;
+        for (int i = 0; i < vocab; i++) {
+            float v = logits[i];
+            if (apply_rep && seen[i]) v = sample_apply_repeat_penalty(v, repeat_penalty);
+            if (hlen < top_k) {
+                int pos = hlen++;
+                heap[pos].id = i;
+                heap[pos].logit = v;
+                heap[pos].prob = 0.0f;
+                while (pos > 0) {
+                    int par = (pos - 1) >> 1;
+                    if (heap[par].logit <= heap[pos].logit) break;
+                    qw3_sample_item tmp = heap[par];
+                    heap[par] = heap[pos];
+                    heap[pos] = tmp;
+                    pos = par;
+                }
+            } else if (v > heap[0].logit) {
+                heap[0].id = i;
+                heap[0].logit = v;
+                heap[0].prob = 0.0f;
+                int pos = 0;
+                for (;;) {
+                    int l = (pos << 1) + 1;
+                    if (l >= hlen) break;
+                    int r = l + 1;
+                    int sm = (r < hlen && heap[r].logit < heap[l].logit) ? r : l;
+                    if (heap[pos].logit <= heap[sm].logit) break;
+                    qw3_sample_item tmp = heap[pos];
+                    heap[pos] = heap[sm];
+                    heap[sm] = tmp;
+                    pos = sm;
+                }
+            }
+        }
+        qsort(heap, (size_t)hlen, sizeof(*heap), sample_item_cmp_desc);
+        return sample_from_sorted_items(heap, hlen, temperature, top_p, min_p, rng);
+    }
+
+    float cutoff = max_logit - 20.0f * temperature;
+    if (min_p > 0.0f) {
+        float mp_cut = max_logit + temperature * logf(min_p) - 1e-4f;
+        if (mp_cut > cutoff) cutoff = mp_cut;
+    }
+    int count = 0;
+    for (int i = 0; i < vocab; i++) {
+        float v = logits[i];
+        if (apply_rep && seen[i]) v = sample_apply_repeat_penalty(v, repeat_penalty);
+        if (v >= cutoff) count++;
+    }
+    if (count <= 0) return max_id;
+    qw3_sample_item *items = qw3_xmalloc((size_t)count * sizeof(*items));
+    int pos = 0;
+    for (int i = 0; i < vocab; i++) {
+        float v = logits[i];
+        if (apply_rep && seen[i]) v = sample_apply_repeat_penalty(v, repeat_penalty);
+        if (v >= cutoff) {
+            items[pos].id = i;
+            items[pos].logit = v;
+            items[pos].prob = 0.0f;
+            pos++;
+        }
+    }
+    qsort(items, (size_t)pos, sizeof(*items), sample_item_cmp_desc);
+    int n = (top_k > 0 && top_k < pos) ? top_k : pos;
+    int id = sample_from_sorted_items(items, n, temperature, top_p, min_p, rng);
+    free(items);
+    return id;
+}
+
 int qw3_session_sample(qw3_session *s, float temperature, int top_k,
                        float top_p, float min_p, uint64_t *rng) {
     if (!s) return -1;
@@ -19753,20 +19872,8 @@ int qw3_session_sample(qw3_session *s, float temperature, int top_k,
         s, temperature, top_k, top_p, min_p, rng, NULL, 1.0f);
     if (metal_id >= 0) return metal_id;
     if (!qw3_session_ensure_cpu_logits(s)) return -1;
-
-    qw3_sample_item *items = qw3_xmalloc((size_t)vocab * sizeof(*items));
-    for (int i = 0; i < vocab; i++) {
-        items[i].id = i;
-        items[i].logit = s->logits[i];
-        items[i].prob = 0.0f;
-    }
-    qsort(items, (size_t)vocab, sizeof(*items), sample_item_cmp_desc);
-
-    int n = top_k;
-    int id = sample_from_sorted_items(items, n, temperature, top_p, min_p,
-                                      rng);
-    free(items);
-    return id;
+    return sample_from_logits_fast(s->logits, vocab, NULL, 1.0f,
+                                   temperature, top_k, top_p, min_p, rng);
 }
 
 int qw3_session_sample_repetition(qw3_session *s, float temperature, int top_k,
@@ -19800,22 +19907,9 @@ int qw3_session_sample_repetition(qw3_session *s, float temperature, int top_k,
         free(seen);
         return -1;
     }
-
-    qw3_sample_item *items = qw3_xmalloc((size_t)vocab * sizeof(*items));
-    for (int i = 0; i < vocab; i++) {
-        items[i].id = i;
-        items[i].logit = seen && seen[i] ?
-            sample_apply_repeat_penalty(s->logits[i], repeat_penalty) :
-            s->logits[i];
-        items[i].prob = 0.0f;
-    }
+    int id = sample_from_logits_fast(s->logits, vocab, seen, repeat_penalty,
+                                     temperature, top_k, top_p, min_p, rng);
     free(seen);
-    qsort(items, (size_t)vocab, sizeof(*items), sample_item_cmp_desc);
-
-    int n = top_k;
-    int id = sample_from_sorted_items(items, n, temperature, top_p, min_p,
-                                      rng);
-    free(items);
     return id;
 }
 
