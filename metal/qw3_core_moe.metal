@@ -151,12 +151,12 @@ kernel void qw3_matvec_iq3_s_pair(constant qw3_matvec_q8_0_args &args,
     up_sum = simd_sum(up_sum);
     if (tid == 0) { out[row] = gate_sum; out[args.n_out + row] = up_sum; }
 }
-inline float4 qw3_iq3s_float_grid(ushort packed) {
+inline half4 qw3_iq3s_half_grid(ushort packed) {
     const uint g = uint(packed);
-    return float4(2u * (g & 7u) + 1u,
-                  2u * ((g >> 3u) & 7u) + 1u,
-                  2u * ((g >> 6u) & 7u) + 1u,
-                  2u * ((g >> 9u) & 7u) + 1u);
+    return half4(2u * (g & 7u) + 1u,
+                 2u * ((g >> 3u) & 7u) + 1u,
+                 2u * ((g >> 6u) & 7u) + 1u,
+                 2u * ((g >> 9u) & 7u) + 1u);
 }
 inline float qw3_iq3s_grid_value(ushort packed, uint j) {
     return float(2u * ((uint(packed) >> (3u * j)) & 7u) + 1u);
@@ -200,27 +200,28 @@ inline float qw3_iq3s_dot32_shared(device const uchar *blk,
     return sum;
 }
 /* Exact IQ3_S grid/sign expansion with FP32 vector products and pre-expanded
- * float4 lookup cache (zero inner-loop byte-to-float unpack overhead). */
+ * half4 lookup cache (halves threadgroup memory while exact for 1..15). */
 inline float qw3_iq3s_dot32_vector(device const uchar *blk,
                                   thread const float4 *xx,
-                                  threadgroup const float4 *grid, uint ib) {
+                                  threadgroup const half4 *grid, uint ib) {
     const float d = float(*((device const half *)blk));
-    device const uchar *qs = blk + 2u + ib * 8u;
+    device const ushort *qs16 = (device const ushort *)(blk + 2u + ib * 8u);
     const uint qhb = uint(blk[66u + ib]);
-    device const uchar *signs = blk + 74u + ib * 4u;
+    device const ushort *sg16 = (device const ushort *)(blk + 74u + ib * 4u);
+    const uint sp = uint(sg16[0]) | (uint(sg16[1]) << 16u);
     const uint scales = uint(blk[106u + ib / 2u]);
     const float db = d * float(1u + 2u * ((scales >> (4u * (ib & 1u))) & 15u));
     float sum = 0.0f;
     for (uint l = 0; l < 4u; l++) {
-        const uint idx1 = uint(qs[2u * l]) | ((qhb << (8u - 2u * l)) & 256u);
-        const uint idx2 = uint(qs[2u * l + 1u]) | ((qhb << (7u - 2u * l)) & 256u);
-        const uint s = uint(signs[l]);
-        const float4 sign1 = select(float4(1.0f), float4(-1.0f),
-                                   (uint4(s) & uint4(1u, 2u, 4u, 8u)) != 0u);
-        const float4 sign2 = select(float4(1.0f), float4(-1.0f),
-                                   (uint4(s) & uint4(16u, 32u, 64u, 128u)) != 0u);
-        sum += dot(grid[idx1] * sign1, xx[2u * l]) +
-               dot(grid[idx2] * sign2, xx[2u * l + 1u]);
+        const uint qpair = uint(qs16[l]);
+        const uint idx1 = (qpair & 255u) | ((qhb << (8u - 2u * l)) & 256u);
+        const uint idx2 = (qpair >> 8u) | ((qhb << (7u - 2u * l)) & 256u);
+        const uint s = (sp >> (8u * l)) & 255u;
+        const uint4 sm1 = (uint4(s) << uint4(31u, 30u, 29u, 28u)) & 0x80000000u;
+        const uint4 sm2 = (uint4(s) << uint4(27u, 26u, 25u, 24u)) & 0x80000000u;
+        const float4 w1 = as_type<float4>(as_type<uint4>(float4(grid[idx1])) ^ sm1);
+        const float4 w2 = as_type<float4>(as_type<uint4>(float4(grid[idx2])) ^ sm2);
+        sum += dot(w1, xx[2u * l]) + dot(w2, xx[2u * l + 1u]);
     }
     return db * sum;
 }
@@ -235,9 +236,9 @@ kernel void qw3_matvec_iq3_s_fast_tpl(constant qw3_matvec_q8_0_args &args,
                                       ushort simd_idx [[simdgroup_index_in_threadgroup]],
                                       ushort lane [[thread_index_in_simdgroup]]) {
     (void)sh;
-    threadgroup float4 grid[512];
+    threadgroup half4 grid[512];
     const uint tid = uint(simd_idx) * 32u + uint(lane);
-    for (uint i = tid; i < 512u; i += Simdgroups * 32u) grid[i] = qw3_iq3s_float_grid(kgrid[i]);
+    for (uint i = tid; i < 512u; i += Simdgroups * 32u) grid[i] = qw3_iq3s_half_grid(kgrid[i]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint first_row = (group * Simdgroups + uint(simd_idx)) * RowsPerSg;
     float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
@@ -307,9 +308,9 @@ kernel void qw3_matvec_iq3_s_pair_fast(constant qw3_matvec_q8_0_args &args,
                                        ushort simd_idx [[simdgroup_index_in_threadgroup]],
                                        ushort lane [[thread_index_in_simdgroup]]) {
     (void)sh;
-    threadgroup float4 grid[512];
+    threadgroup half4 grid[512];
     const uint tid = uint(simd_idx) * 32u + uint(lane);
-    for (uint i = tid; i < 512u; i += 64u) grid[i] = qw3_iq3s_float_grid(kgrid[i]);
+    for (uint i = tid; i < 512u; i += 64u) grid[i] = qw3_iq3s_half_grid(kgrid[i]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint nr0 = 4u;
     const uint nsg = 2u;
@@ -364,10 +365,10 @@ kernel void qw3_matvec_iq3_s_pair_fast(constant qw3_matvec_q8_0_args &args,
     }
 }
 
-/* Unified dense pair decode kernel for same-type and mixed-type IQ pairs.
+/* Unified dense pair decode kernel for same-type and mixed-type IQ2/IQ3 pairs.
  * Supports both fused FFN gate+up+SwiGLU (writing directly to inner) and
  * split projections such as DeltaNet (qkv, z) sharing x1.
- * Quant codes: 18 = IQ3_XXS, 21 = IQ3_S, 22 = IQ2_S. */
+ * Quant codes: 16 = IQ2_XXS, 17 = IQ2_XS, 18 = IQ3_XXS, 21 = IQ3_S, 22 = IQ2_S. */
 struct qw3_matvec_pair_args {
     uint n_in;
     uint n_out_a;
@@ -391,26 +392,32 @@ kernel void qw3_matvec_dense_pair_tpl(
     uint group [[threadgroup_position_in_grid]],
     ushort simd_idx [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
-    constexpr uint NGA_F4 = TypeA == 18u ? 256u : TypeA == 21u ? 512u : 1u;
-    constexpr uint NGA_U4 = TypeA == 22u ? 2048u : 1u;
-    constexpr uint NGB_F4 = (TypeB == TypeA) ? 1u :
+    constexpr uint NGA_H4 = TypeA == 18u ? 256u : TypeA == 21u ? 512u : 1u;
+    constexpr uint NGA_U4 = TypeA == 16u ? 512u : TypeA == 17u ? 1024u : TypeA == 22u ? 2048u : 1u;
+    constexpr uint NGB_H4 = (TypeB == TypeA) ? 1u :
                             (TypeB == 18u ? 256u : TypeB == 21u ? 512u : 1u);
-    constexpr uint NBA = TypeA == 18u ? 98u : TypeA == 21u ? 110u : 82u;
-    constexpr uint NBB = TypeB == 18u ? 98u : TypeB == 21u ? 110u : 82u;
-    threadgroup float4 grid_a_f4[NGA_F4];
+    constexpr uint NGB_U4 = (TypeB == TypeA) ? 1u :
+                            (TypeB == 16u ? 512u : TypeB == 17u ? 1024u : TypeB == 22u ? 2048u : 1u);
+    constexpr uint NBA = TypeA == 16u ? 66u : TypeA == 17u ? 74u : TypeA == 18u ? 98u : TypeA == 21u ? 110u : 82u;
+    constexpr uint NBB = TypeB == 16u ? 66u : TypeB == 17u ? 74u : TypeB == 18u ? 98u : TypeB == 21u ? 110u : 82u;
+    constexpr bool NEED_SIGNS = (TypeA == 16u || TypeA == 17u || TypeA == 18u ||
+                                 TypeB == 16u || TypeB == 17u || TypeB == 18u);
+    threadgroup half4 grid_a_h4[NGA_H4];
     threadgroup uchar4 grid_a_u4[NGA_U4];
-    threadgroup float4 grid_b_f4[NGB_F4];
-    threadgroup uchar signs[(TypeA == 18u || TypeB == 18u) ? 128 : 1];
+    threadgroup half4 grid_b_h4[NGB_H4];
+    threadgroup uchar4 grid_b_u4[NGB_U4];
+    threadgroup uchar signs[NEED_SIGNS ? 128 : 1];
     const uint tid = uint(simd_idx) * 32u + uint(lane);
     constexpr uint NT = Simdgroups * 32u;
     if (TypeA == 18u) {
         for (uint i = tid; i < 256u; i += NT)
-            grid_a_f4[i] = qw3_iq3xxs_float_grid(grid_a_src[i]);
+            grid_a_h4[i] = qw3_iq3xxs_half_grid(grid_a_src[i]);
     } else if (TypeA == 21u) {
         for (uint i = tid; i < 512u; i += NT)
-            grid_a_f4[i] = qw3_iq3s_float_grid(grid_a_src[i]);
+            grid_a_h4[i] = qw3_iq3s_half_grid(grid_a_src[i]);
     } else {
-        for (uint i = tid; i < 1024u; i += NT) {
+        constexpr uint NG = TypeA == 16u ? 256u : TypeA == 17u ? 512u : 1024u;
+        for (uint i = tid; i < NG; i += NT) {
             const ushort p = grid_a_src[i];
             grid_a_u4[2u * i] = uchar4(qw3_iq2_grid_value(p, 0u),
                                        qw3_iq2_grid_value(p, 1u),
@@ -425,13 +432,26 @@ kernel void qw3_matvec_dense_pair_tpl(
     if (TypeB != TypeA) {
         if (TypeB == 18u) {
             for (uint i = tid; i < 256u; i += NT)
-                grid_b_f4[i] = qw3_iq3xxs_float_grid(grid_b_src[i]);
+                grid_b_h4[i] = qw3_iq3xxs_half_grid(grid_b_src[i]);
         } else if (TypeB == 21u) {
             for (uint i = tid; i < 512u; i += NT)
-                grid_b_f4[i] = qw3_iq3s_float_grid(grid_b_src[i]);
+                grid_b_h4[i] = qw3_iq3s_half_grid(grid_b_src[i]);
+        } else {
+            constexpr uint NG = TypeB == 16u ? 256u : TypeB == 17u ? 512u : 1024u;
+            for (uint i = tid; i < NG; i += NT) {
+                const ushort p = grid_b_src[i];
+                grid_b_u4[2u * i] = uchar4(qw3_iq2_grid_value(p, 0u),
+                                           qw3_iq2_grid_value(p, 1u),
+                                           qw3_iq2_grid_value(p, 2u),
+                                           qw3_iq2_grid_value(p, 3u));
+                grid_b_u4[2u * i + 1u] = uchar4(qw3_iq2_grid_value(p, 4u),
+                                                qw3_iq2_grid_value(p, 5u),
+                                                qw3_iq2_grid_value(p, 6u),
+                                                qw3_iq2_grid_value(p, 7u));
+            }
         }
     }
-    if (TypeA == 18u || TypeB == 18u) {
+    if (NEED_SIGNS) {
         for (uint i = tid; i < 128u; i += NT) signs[i] = sign_table[i];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -452,30 +472,38 @@ kernel void qw3_matvec_dense_pair_tpl(
         if (va0) {
             device const uchar *blk = w_a + uint64_t(row0) * uint64_t(args.row_bytes_a) +
                                       uint64_t(b) * uint64_t(NBA);
-            if (TypeA == 18u) sa0 += qw3_iq3xxs_dot32_vector(blk, xx, grid_a_f4, signs, ib);
-            else if (TypeA == 21u) sa0 += qw3_iq3s_dot32_vector(blk, xx, grid_a_f4, ib);
+            if (TypeA == 18u) sa0 += qw3_iq3xxs_dot32_vector(blk, xx, grid_a_h4, signs, ib);
+            else if (TypeA == 21u) sa0 += qw3_iq3s_dot32_vector(blk, xx, grid_a_h4, ib);
+            else if (TypeA == 16u) sa0 += qw3_iq2_dot32_vector<0>(blk, xx, grid_a_u4, signs, ib);
+            else if (TypeA == 17u) sa0 += qw3_iq2_dot32_vector<1>(blk, xx, grid_a_u4, signs, ib);
             else sa0 += qw3_iq2_dot32_vector<2>(blk, xx, grid_a_u4, signs, ib);
         }
         if (vb0) {
             device const uchar *blk = w_b + uint64_t(row0) * uint64_t(args.row_bytes_b) +
                                       uint64_t(b) * uint64_t(NBB);
-            if (TypeB == 18u) sb0 += qw3_iq3xxs_dot32_vector(blk, xx, (TypeB == TypeA) ? grid_a_f4 : grid_b_f4, signs, ib);
-            else if (TypeB == 21u) sb0 += qw3_iq3s_dot32_vector(blk, xx, (TypeB == TypeA) ? grid_a_f4 : grid_b_f4, ib);
-            else sb0 += qw3_iq2_dot32_vector<2>(blk, xx, grid_a_u4, signs, ib);
+            if (TypeB == 18u) sb0 += qw3_iq3xxs_dot32_vector(blk, xx, (TypeB == TypeA) ? grid_a_h4 : grid_b_h4, signs, ib);
+            else if (TypeB == 21u) sb0 += qw3_iq3s_dot32_vector(blk, xx, (TypeB == TypeA) ? grid_a_h4 : grid_b_h4, ib);
+            else if (TypeB == 16u) sb0 += qw3_iq2_dot32_vector<0>(blk, xx, (TypeB == TypeA) ? grid_a_u4 : grid_b_u4, signs, ib);
+            else if (TypeB == 17u) sb0 += qw3_iq2_dot32_vector<1>(blk, xx, (TypeB == TypeA) ? grid_a_u4 : grid_b_u4, signs, ib);
+            else sb0 += qw3_iq2_dot32_vector<2>(blk, xx, (TypeB == TypeA) ? grid_a_u4 : grid_b_u4, signs, ib);
         }
         if (va1) {
             device const uchar *blk = w_a + uint64_t(row1) * uint64_t(args.row_bytes_a) +
                                       uint64_t(b) * uint64_t(NBA);
-            if (TypeA == 18u) sa1 += qw3_iq3xxs_dot32_vector(blk, xx, grid_a_f4, signs, ib);
-            else if (TypeA == 21u) sa1 += qw3_iq3s_dot32_vector(blk, xx, grid_a_f4, ib);
+            if (TypeA == 18u) sa1 += qw3_iq3xxs_dot32_vector(blk, xx, grid_a_h4, signs, ib);
+            else if (TypeA == 21u) sa1 += qw3_iq3s_dot32_vector(blk, xx, grid_a_h4, ib);
+            else if (TypeA == 16u) sa1 += qw3_iq2_dot32_vector<0>(blk, xx, grid_a_u4, signs, ib);
+            else if (TypeA == 17u) sa1 += qw3_iq2_dot32_vector<1>(blk, xx, grid_a_u4, signs, ib);
             else sa1 += qw3_iq2_dot32_vector<2>(blk, xx, grid_a_u4, signs, ib);
         }
         if (vb1) {
             device const uchar *blk = w_b + uint64_t(row1) * uint64_t(args.row_bytes_b) +
                                       uint64_t(b) * uint64_t(NBB);
-            if (TypeB == 18u) sb1 += qw3_iq3xxs_dot32_vector(blk, xx, (TypeB == TypeA) ? grid_a_f4 : grid_b_f4, signs, ib);
-            else if (TypeB == 21u) sb1 += qw3_iq3s_dot32_vector(blk, xx, (TypeB == TypeA) ? grid_a_f4 : grid_b_f4, ib);
-            else sb1 += qw3_iq2_dot32_vector<2>(blk, xx, grid_a_u4, signs, ib);
+            if (TypeB == 18u) sb1 += qw3_iq3xxs_dot32_vector(blk, xx, (TypeB == TypeA) ? grid_a_h4 : grid_b_h4, signs, ib);
+            else if (TypeB == 21u) sb1 += qw3_iq3s_dot32_vector(blk, xx, (TypeB == TypeA) ? grid_a_h4 : grid_b_h4, ib);
+            else if (TypeB == 16u) sb1 += qw3_iq2_dot32_vector<0>(blk, xx, (TypeB == TypeA) ? grid_a_u4 : grid_b_u4, signs, ib);
+            else if (TypeB == 17u) sb1 += qw3_iq2_dot32_vector<1>(blk, xx, (TypeB == TypeA) ? grid_a_u4 : grid_b_u4, signs, ib);
+            else sb1 += qw3_iq2_dot32_vector<2>(blk, xx, (TypeB == TypeA) ? grid_a_u4 : grid_b_u4, signs, ib);
         }
     }
     sa0 = simd_sum(sa0); sa1 = simd_sum(sa1);
@@ -508,7 +536,20 @@ template [[host_name("qw3_matvec_pair_iq3xxs_iq3s_split")]]    kernel qw3_matvec
 template [[host_name("qw3_matvec_pair_iq3s_iq3s_swiglu")]]     kernel qw3_matvec_dense_pair_t qw3_matvec_dense_pair_tpl<21, 21, 8, true>;
 template [[host_name("qw3_matvec_pair_iq3s_iq3s_split")]]      kernel qw3_matvec_dense_pair_t qw3_matvec_dense_pair_tpl<21, 21, 8, false>;
 template [[host_name("qw3_matvec_pair_iq2s_iq2s_swiglu")]]     kernel qw3_matvec_dense_pair_t qw3_matvec_dense_pair_tpl<22, 22, 8, true>;
+template [[host_name("qw3_matvec_pair_iq2s_iq2s_split")]]      kernel qw3_matvec_dense_pair_t qw3_matvec_dense_pair_tpl<22, 22, 8, false>;
 template [[host_name("qw3_matvec_pair_iq2s_iq3xxs_swiglu")]]   kernel qw3_matvec_dense_pair_t qw3_matvec_dense_pair_tpl<22, 18, 8, true>;
+template [[host_name("qw3_matvec_pair_iq2s_iq3xxs_split")]]    kernel qw3_matvec_dense_pair_t qw3_matvec_dense_pair_tpl<22, 18, 8, false>;
+template [[host_name("qw3_matvec_pair_iq2s_iq3s_swiglu")]]     kernel qw3_matvec_dense_pair_t qw3_matvec_dense_pair_tpl<22, 21, 8, true>;
+template [[host_name("qw3_matvec_pair_iq2s_iq3s_split")]]      kernel qw3_matvec_dense_pair_t qw3_matvec_dense_pair_tpl<22, 21, 8, false>;
+template [[host_name("qw3_matvec_pair_iq2xxs_iq2xxs_swiglu")]] kernel qw3_matvec_dense_pair_t qw3_matvec_dense_pair_tpl<16, 16, 8, true>;
+template [[host_name("qw3_matvec_pair_iq2xxs_iq2xs_swiglu")]]  kernel qw3_matvec_dense_pair_t qw3_matvec_dense_pair_tpl<16, 17, 8, true>;
+template [[host_name("qw3_matvec_pair_iq2xxs_iq2s_swiglu")]]   kernel qw3_matvec_dense_pair_t qw3_matvec_dense_pair_tpl<16, 22, 8, true>;
+template [[host_name("qw3_matvec_pair_iq2xxs_iq2s_split")]]    kernel qw3_matvec_dense_pair_t qw3_matvec_dense_pair_tpl<16, 22, 8, false>;
+template [[host_name("qw3_matvec_pair_iq2xxs_iq3xxs_swiglu")]] kernel qw3_matvec_dense_pair_t qw3_matvec_dense_pair_tpl<16, 18, 8, true>;
+template [[host_name("qw3_matvec_pair_iq2xxs_iq3xxs_split")]]  kernel qw3_matvec_dense_pair_t qw3_matvec_dense_pair_tpl<16, 18, 8, false>;
+template [[host_name("qw3_matvec_pair_iq2xs_iq2xs_swiglu")]]   kernel qw3_matvec_dense_pair_t qw3_matvec_dense_pair_tpl<17, 17, 8, true>;
+template [[host_name("qw3_matvec_pair_iq2xs_iq2s_swiglu")]]    kernel qw3_matvec_dense_pair_t qw3_matvec_dense_pair_tpl<17, 22, 8, true>;
+template [[host_name("qw3_matvec_pair_iq2xs_iq3xxs_swiglu")]]  kernel qw3_matvec_dense_pair_t qw3_matvec_dense_pair_tpl<17, 18, 8, true>;
 kernel void qw3_matvec_iq3_s_expert_slot_pair(constant qw3_expert_slot_args &args,
                                               device const uchar *gate_weights,
                                               device const uchar *up_weights,

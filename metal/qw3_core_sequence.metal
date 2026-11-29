@@ -99,6 +99,32 @@ kernel void qw3_l2norm_heads(constant qw3_l2norm_args &args,
     float scale = 1.0f / max(sqrt(ss), args.eps);
     for (uint i = tid; i < args.head_dim; i += nt) yh[i] = xh[i] * scale;
 }
+struct qw3_l2norm_qk_decode_args { uint n_heads; uint head_dim; float eps; };
+kernel void qw3_l2norm_qk_decode(constant qw3_l2norm_qk_decode_args &args,
+                                 device const float *qkv_conv,
+                                 device float *q_out,
+                                 device float *k_out,
+                                 threadgroup float *sh,
+                                 uint group [[threadgroup_position_in_grid]],
+                                 ushort tid [[thread_index_in_threadgroup]],
+                                 ushort simd_idx [[simdgroup_index_in_threadgroup]],
+                                 ushort lane [[thread_index_in_simdgroup]],
+                                 ushort nt [[threads_per_threadgroup]]) {
+    if (group >= args.n_heads * 2u) return;
+    const bool is_k = group >= args.n_heads;
+    const uint head = is_k ? (group - args.n_heads) : group;
+    device const float *xh = qkv_conv + uint64_t(group) * args.head_dim;
+    device float *yh = (is_k ? k_out : q_out) + uint64_t(head) * args.head_dim;
+    float ss = 0.0f;
+    for (uint i = tid; i < args.head_dim; i += nt) ss += xh[i] * xh[i];
+    ss = simd_sum(ss);
+    if (lane == 0) sh[simd_idx] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    ss = lane < 32 ? sh[lane] : 0.0f;
+    ss = simd_sum(ss);
+    float scale = 1.0f / max(sqrt(ss), args.eps);
+    for (uint i = tid; i < args.head_dim; i += nt) yh[i] = xh[i] * scale;
+}
 struct qw3_l2norm_qk_batch_args { uint n_tokens; uint conv_offset; uint stride; uint n_qk_heads; uint head_dim; float eps; };
 kernel void qw3_l2norm_qk_batch(constant qw3_l2norm_qk_batch_args &args,
                                 device float *scratch,
@@ -304,6 +330,109 @@ kernel void qw3_gqa_k_norm_rope_batch(constant qw3_gqa_norm_rope_batch_args &arg
         float x0 = kh[p] * scale * w[p];
         float x1 = kh[p + half_dim] * scale * w[p + half_dim];
         yo[i] = i < half_dim ? (x0 * c - x1 * s) : (x0 * s + x1 * c);
+    }
+}
+struct qw3_gqa_decode_prep_args {
+    uint n_heads;
+    uint head_dim;
+    uint rope_dim;
+    uint pos;
+    uint tail_row;
+    float theta;
+    float eps;
+};
+kernel void qw3_gqa_q_norm_gate_rope_decode(constant qw3_gqa_decode_prep_args &args,
+                                            device const float *qg,
+                                            device const float *w,
+                                            device float *q_out,
+                                            device float *gate_out,
+                                            threadgroup float *sh,
+                                            uint head [[threadgroup_position_in_grid]],
+                                            ushort tid [[thread_index_in_threadgroup]],
+                                            ushort simd_idx [[simdgroup_index_in_threadgroup]],
+                                            ushort lane [[thread_index_in_simdgroup]],
+                                            ushort nt [[threads_per_threadgroup]]) {
+    if (head >= args.n_heads) return;
+    device const float *qh = qg + uint64_t(head) * uint64_t(args.head_dim) * 2ull;
+    device const float *gh = qh + args.head_dim;
+    device float *yo = q_out + uint64_t(head) * args.head_dim;
+    device float *go = gate_out + uint64_t(head) * args.head_dim;
+    float ss = 0.0f;
+    for (uint i = tid; i < args.head_dim; i += nt) ss += qh[i] * qh[i];
+    ss = simd_sum(ss);
+    if (lane == 0) sh[simd_idx] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const ushort n_simd = (nt + 31u) >> 5u;
+    ss = lane < n_simd ? sh[lane] : 0.0f;
+    ss = simd_sum(ss);
+    float scale = rsqrt(ss / float(args.head_dim) + args.eps);
+    const uint half_dim = args.rope_dim / 2u;
+    for (uint i = tid; i < args.head_dim; i += nt) {
+        go[i] = gh[i];
+        if (i >= args.rope_dim) {
+            yo[i] = qh[i] * scale * w[i];
+            continue;
+        }
+        const uint p = i < half_dim ? i : (i - half_dim);
+        const float freq = pow(args.theta, -float(2u * p) / float(args.rope_dim));
+        const float ang = float(args.pos) * freq;
+        const float c = cos(ang);
+        const float s = sin(ang);
+        const float x0 = qh[p] * scale * w[p];
+        const float x1 = qh[p + half_dim] * scale * w[p + half_dim];
+        yo[i] = i < half_dim ? (x0 * c - x1 * s) : (x0 * s + x1 * c);
+    }
+}
+kernel void qw3_gqa_k_norm_rope_store_f16_decode(constant qw3_gqa_decode_prep_args &args,
+                                                 device const float *k_in,
+                                                 device const float *v_in,
+                                                 device const float *w,
+                                                 device half *k_cache,
+                                                 device half *v_cache,
+                                                 device half *tail,
+                                                 threadgroup float *sh,
+                                                 uint kvh [[threadgroup_position_in_grid]],
+                                                 ushort tid [[thread_index_in_threadgroup]],
+                                                 ushort simd_idx [[simdgroup_index_in_threadgroup]],
+                                                 ushort lane [[thread_index_in_simdgroup]],
+                                                 ushort nt [[threads_per_threadgroup]]) {
+    if (kvh >= args.n_heads) return;
+    const uint base = kvh * args.head_dim;
+    device const float *kh = k_in + base;
+    device const float *vh = v_in + base;
+    float ss = 0.0f;
+    for (uint i = tid; i < args.head_dim; i += nt) ss += kh[i] * kh[i];
+    ss = simd_sum(ss);
+    if (lane == 0) sh[simd_idx] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const ushort n_simd = (nt + 31u) >> 5u;
+    ss = lane < n_simd ? sh[lane] : 0.0f;
+    ss = simd_sum(ss);
+    float scale = rsqrt(ss / float(args.head_dim) + args.eps);
+    const uint half_dim = args.rope_dim / 2u;
+    const uint kv_stride = args.n_heads * args.head_dim;
+    const uint64_t plane = 32ull * args.n_heads * kv_stride;
+    const uint64_t tail_base = (uint64_t(kvh) * 32ull + args.tail_row) * kv_stride;
+    for (uint i = tid; i < args.head_dim; i += nt) {
+        float kv_f;
+        if (i >= args.rope_dim) {
+            kv_f = kh[i] * scale * w[i];
+        } else {
+            const uint p = i < half_dim ? i : (i - half_dim);
+            const float freq = pow(args.theta, -float(2u * p) / float(args.rope_dim));
+            const float ang = float(args.pos) * freq;
+            const float c = cos(ang);
+            const float s = sin(ang);
+            const float x0 = kh[p] * scale * w[p];
+            const float x1 = kh[p + half_dim] * scale * w[p + half_dim];
+            kv_f = i < half_dim ? (x0 * c - x1 * s) : (x0 * s + x1 * c);
+        }
+        const half kv = half(kv_f);
+        const half vv = half(vh[i]);
+        k_cache[base + i] = kv;
+        v_cache[base + i] = vv;
+        tail[tail_base + i] = kv;
+        tail[plane + tail_base + i] = vv;
     }
 }
 struct qw3_rope_args { uint n_heads; uint head_dim; uint rope_dim; int pos; float theta; };
@@ -1644,22 +1773,19 @@ kernel void qw3_gqa_attend_n_inner_heads3(constant qw3_gqa_n_args &args,
     for (uint t = 0; t < args.n_ctx; t++) {
         uint64_t kv_idx = (uint64_t(t) * args.n_kv_heads + kvh) * args.head_dim + i;
         float kval = (i < args.head_dim) ? qw3_gqa_cache_load(k_cache, k_cache_f16, kv_idx, args.kv_type) : 0.0f;
+        const uint buf = (t & 1u) * 24u;
         for (uint gh = 0; gh < 3u; gh++) {
             float part = (gh < group_heads && i < args.head_dim) ? qv[gh] * kval : 0.0f;
             part = simd_sum(part);
-            if (lane == 0) sh[gh * 8u + uint(simd_idx)] = part;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint gh = 0; gh < 3u; gh++) {
-            float dot = (gh < group_heads && uint(tid) < n_simd) ? sh[gh * 8u + uint(tid)] : 0.0f;
-            dot = simd_sum(dot);
-            if (tid == 0) sh[gh] = dot;
+            if (lane == 0) sh[buf + gh * 8u + uint(simd_idx)] = part;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float vv = (i < args.head_dim) ? qw3_gqa_cache_load(v_cache, v_cache_f16, kv_idx, args.kv_type) : 0.0f;
         for (uint gh = 0; gh < 3u; gh++) {
             if (gh < group_heads) {
-                float score = sh[gh] * scale;
+                float dot = (uint(lane) < n_simd) ? sh[buf + gh * 8u + uint(lane)] : 0.0f;
+                dot = simd_sum(dot);
+                float score = dot * scale;
                 float next_max = max(max_score[gh], score);
                 float prev_scale = exp(max_score[gh] - next_max);
                 float cur_scale = exp(score - next_max);
@@ -1668,7 +1794,6 @@ kernel void qw3_gqa_attend_n_inner_heads3(constant qw3_gqa_n_args &args,
                 max_score[gh] = next_max;
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (i < args.head_dim) {
         for (uint gh = 0; gh < 3u; gh++) {

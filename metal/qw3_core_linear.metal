@@ -264,18 +264,22 @@ kernel void qw3_matvec_q8_0_pair(constant qw3_matvec_q8_0_pair_args &args,
     float sumb = 0.0f;
     uint n_blocks = args.n_in / 32;
     for (uint b = tid; b < n_blocks; b += nt) {
-        device const float *xx = x + b * 32;
-        device const uchar *blka = wra + b * 34;
-        device const uchar *blkb = wrb + b * 34;
-        half da = *((device const half *)blka);
-        half db = *((device const half *)blkb);
-        for (uint i = 0; i < 32; i++) {
-            char qa = *((device const char *)(blka + 2 + i));
-            char qb = *((device const char *)(blkb + 2 + i));
-            float xv = xx[i];
-            suma += float(da) * float(qa) * xv;
-            sumb += float(db) * float(qb) * xv;
+        device const float4 *x4 = (device const float4 *)(x + b * 32u);
+        device const uchar *blka = wra + b * 34u;
+        device const uchar *blkb = wrb + b * 34u;
+        const float da = float(*((device const half *)blka));
+        const float db = float(*((device const half *)blkb));
+        device const char *qa = (device const char *)(blka + 2u);
+        device const char *qb = (device const char *)(blkb + 2u);
+        float ba = 0.0f, bb = 0.0f;
+        for (uint j = 0; j < 8u; j++) {
+            const float4 xv = x4[j];
+            const uint k = j * 4u;
+            ba += dot(float4(qa[k], qa[k + 1u], qa[k + 2u], qa[k + 3u]), xv);
+            bb += dot(float4(qb[k], qb[k + 1u], qb[k + 2u], qb[k + 3u]), xv);
         }
+        suma += da * ba;
+        sumb += db * bb;
     }
     suma = simd_sum(suma);
     sumb = simd_sum(sumb);
@@ -908,6 +912,82 @@ kernel void qw3_matvec_q2_k(constant qw3_matvec_q8_0_args &args,
     sum = simd_sum(sum);
     if (tid == 0) out[row] = sum;
 }
+inline float qw3_q2_k_dot32_vector(device const uchar *blk,
+                                   thread const float4 *x0,
+                                   thread const float4 *x1,
+                                   float sum_x0, float sum_x1,
+                                   uint half_block, uint j) {
+    const float d = float(*((device const half *)(blk + 80u)));
+    const float dmin = float(*((device const half *)(blk + 82u)));
+    const uint sc0 = uint(blk[half_block * 8u + 2u * j]);
+    const uint sc1 = uint(blk[half_block * 8u + 2u * j + 1u]);
+    const float dl0 = d * float(sc0 & 15u);
+    const float ml0 = dmin * float(sc0 >> 4u);
+    const float dl1 = d * float(sc1 & 15u);
+    const float ml1 = dmin * float(sc1 >> 4u);
+    const uint shift = 2u * j;
+    device const uchar *q = blk + 16u + half_block * 32u;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (uint l = 0; l < 4u; l++) {
+        const uint k = l * 4u;
+        const uchar4 q0 = uchar4(q[k], q[k + 1u], q[k + 2u], q[k + 3u]);
+        const uchar4 q1 = uchar4(q[k + 16u], q[k + 17u], q[k + 18u], q[k + 19u]);
+        acc0 += dot(float4((q0 >> shift) & 3u), x0[l]);
+        acc1 += dot(float4((q1 >> shift) & 3u), x1[l]);
+    }
+    return dl0 * acc0 - ml0 * sum_x0 + dl1 * acc1 - ml1 * sum_x1;
+}
+template<bool AddX0 = false>
+kernel void qw3_matvec_q2_k_fast_tpl(constant qw3_matvec_q8_0_args &args,
+                                     device const uchar *weights,
+                                     device const float *x,
+                                     device float *out,
+                                     threadgroup float *sh,
+                                     uint group [[threadgroup_position_in_grid]],
+                                     ushort simd_idx [[simdgroup_index_in_threadgroup]],
+                                     ushort lane [[thread_index_in_simdgroup]]) {
+    (void)sh;
+    const uint first_row = (group * 2u + uint(simd_idx)) * 4u;
+    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+    const uint nb32 = (args.n_in / 256u) * 8u;
+    for (uint ib32 = uint(lane); ib32 < nb32; ib32 += 32u) {
+        const uint b = ib32 >> 3u;
+        const uint hb = (ib32 >> 2u) & 1u;
+        const uint j = ib32 & 3u;
+        const uint64_t xbase = uint64_t(b) * 256ull + uint64_t(hb) * 128ull + uint64_t(j) * 32ull;
+        device const float4 *x4 = (device const float4 *)(x + xbase);
+        float4 x0[4] = { x4[0], x4[1], x4[2], x4[3] };
+        float4 x1[4] = { x4[4], x4[5], x4[6], x4[7] };
+        const float4 s0 = (x0[0] + x0[1]) + (x0[2] + x0[3]);
+        const float4 s1 = (x1[0] + x1[1]) + (x1[2] + x1[3]);
+        const float sum_x0 = (s0.x + s0.y) + (s0.z + s0.w);
+        const float sum_x1 = (s1.x + s1.y) + (s1.z + s1.w);
+        const uint64_t blk_off = uint64_t(b) * 84ull;
+        if (first_row < args.n_out)
+            sum0 += qw3_q2_k_dot32_vector(weights + uint64_t(first_row) * uint64_t(args.row_bytes) + blk_off,
+                                          x0, x1, sum_x0, sum_x1, hb, j);
+        if (first_row + 1u < args.n_out)
+            sum1 += qw3_q2_k_dot32_vector(weights + uint64_t(first_row + 1u) * uint64_t(args.row_bytes) + blk_off,
+                                          x0, x1, sum_x0, sum_x1, hb, j);
+        if (first_row + 2u < args.n_out)
+            sum2 += qw3_q2_k_dot32_vector(weights + uint64_t(first_row + 2u) * uint64_t(args.row_bytes) + blk_off,
+                                          x0, x1, sum_x0, sum_x1, hb, j);
+        if (first_row + 3u < args.n_out)
+            sum3 += qw3_q2_k_dot32_vector(weights + uint64_t(first_row + 3u) * uint64_t(args.row_bytes) + blk_off,
+                                          x0, x1, sum_x0, sum_x1, hb, j);
+    }
+    sum0 = simd_sum(sum0); sum1 = simd_sum(sum1);
+    sum2 = simd_sum(sum2); sum3 = simd_sum(sum3);
+    if (lane == 0u) {
+        if (first_row < args.n_out) out[first_row] = AddX0 ? (out[first_row] + sum0) : sum0;
+        if (first_row + 1u < args.n_out) out[first_row + 1u] = AddX0 ? (out[first_row + 1u] + sum1) : sum1;
+        if (first_row + 2u < args.n_out) out[first_row + 2u] = AddX0 ? (out[first_row + 2u] + sum2) : sum2;
+        if (first_row + 3u < args.n_out) out[first_row + 3u] = AddX0 ? (out[first_row + 3u] + sum3) : sum3;
+    }
+}
+typedef decltype(qw3_matvec_q2_k_fast_tpl<false>) qw3_matvec_q2_k_fast_t;
+template [[host_name("qw3_matvec_q2_k_fast")]] kernel qw3_matvec_q2_k_fast_t qw3_matvec_q2_k_fast_tpl<false>;
+template [[host_name("qw3_matvec_q2_k_add_x0_fast")]] kernel qw3_matvec_q2_k_fast_t qw3_matvec_q2_k_fast_tpl<true>;
 kernel void qw3_matmul_q2_k_batch4(
                             constant qw3_matmul_q8_0_batch_args &args,
                             device const uchar *weights,
@@ -1306,14 +1386,15 @@ inline float qw3_q4_k_dot32_pair(device const uchar *blk,
     return (d * float(sc0)) * dot_lo - (dmin * float(mn0)) * sum_xlo +
            (d * float(sc1)) * dot_hi - (dmin * float(mn1)) * sum_xhi;
 }
-kernel void qw3_matvec_q4_k_fast(constant qw3_matvec_q8_0_args &args,
-                                 device const uchar *weights,
-                                 device const float *x,
-                                 device float *out,
-                                 threadgroup float *sh,
-                                 uint group [[threadgroup_position_in_grid]],
-                                 ushort simd_idx [[simdgroup_index_in_threadgroup]],
-                                 ushort lane [[thread_index_in_simdgroup]]) {
+template<bool AddX0 = false>
+kernel void qw3_matvec_q4_k_fast_tpl(constant qw3_matvec_q8_0_args &args,
+                                     device const uchar *weights,
+                                     device const float *x,
+                                     device float *out,
+                                     threadgroup float *sh,
+                                     uint group [[threadgroup_position_in_grid]],
+                                     ushort simd_idx [[simdgroup_index_in_threadgroup]],
+                                     ushort lane [[thread_index_in_simdgroup]]) {
     (void)sh;
     const uint nr0 = 4u;
     const uint nsg = 2u;
@@ -1357,15 +1438,18 @@ kernel void qw3_matvec_q4_k_fast(constant qw3_matvec_q8_0_args &args,
     sum3 = simd_sum(sum3);
     if (lane == 0u) {
         uint row = first_row;
-        if (row < args.n_out) out[row] = sum0;
+        if (row < args.n_out) out[row] = AddX0 ? (out[row] + sum0) : sum0;
         row = first_row + 1u;
-        if (row < args.n_out) out[row] = sum1;
+        if (row < args.n_out) out[row] = AddX0 ? (out[row] + sum1) : sum1;
         row = first_row + 2u;
-        if (row < args.n_out) out[row] = sum2;
+        if (row < args.n_out) out[row] = AddX0 ? (out[row] + sum2) : sum2;
         row = first_row + 3u;
-        if (row < args.n_out) out[row] = sum3;
+        if (row < args.n_out) out[row] = AddX0 ? (out[row] + sum3) : sum3;
     }
 }
+typedef decltype(qw3_matvec_q4_k_fast_tpl<false>) qw3_matvec_q4_k_fast_t;
+template [[host_name("qw3_matvec_q4_k_fast")]] kernel qw3_matvec_q4_k_fast_t qw3_matvec_q4_k_fast_tpl<false>;
+template [[host_name("qw3_matvec_q4_k_add_x0_fast")]] kernel qw3_matvec_q4_k_fast_t qw3_matvec_q4_k_fast_tpl<true>;
 kernel void qw3_matvec_iq4_nl(constant qw3_matvec_q8_0_args &args,
                               device const uchar *weights,
                               device const float *x,
@@ -2460,9 +2544,8 @@ inline float qw3_iq2_dot32_vector(device const uchar *blk,
     device const uchar *qs = blk + 2u;
     uint packed = 0u, scale = 0u;
     if (Kind == 0u) {
-        device const uchar *sp = qs + 8u * ib + 4u;
-        packed = uint(sp[0]) | (uint(sp[1]) << 8u) |
-                 (uint(sp[2]) << 16u) | (uint(sp[3]) << 24u);
+        device const ushort *sp16 = (device const ushort *)(qs + 8u * ib + 4u);
+        packed = uint(sp16[0]) | (uint(sp16[1]) << 16u);
     } else {
         scale = uint(blk[(Kind == 1u ? 66u : 74u) + ib]);
     }
@@ -2473,8 +2556,7 @@ inline float qw3_iq2_dot32_vector(device const uchar *blk,
             idx = uint(qs[8u * ib + l]);
             s = uint(signs[(packed >> (7u * l)) & 127u]);
         } else if (Kind == 1u) {
-            const uint off = 2u * (4u * ib + l);
-            const uint q = uint(qs[off]) | (uint(qs[off + 1u]) << 8u);
+            const uint q = uint(*((device const ushort *)(qs + 2u * (4u * ib + l))));
             idx = q & 511u;
             s = uint(signs[q >> 9u]);
         } else {
@@ -2482,12 +2564,11 @@ inline float qw3_iq2_dot32_vector(device const uchar *blk,
                   ((uint(blk[66u + ib]) << (8u - 2u * l)) & 0x300u);
             s = uint(blk[34u + 4u * ib + l]);
         }
-        const float4 sign1 = select(float4(1.0f), float4(-1.0f),
-                                   (uint4(s) & uint4(1u, 2u, 4u, 8u)) != 0u);
-        const float4 sign2 = select(float4(1.0f), float4(-1.0f),
-                                   (uint4(s) & uint4(16u, 32u, 64u, 128u)) != 0u);
-        const float v = dot(float4(grid[2u * idx]) * sign1, xx[2u * l]) +
-                        dot(float4(grid[2u * idx + 1u]) * sign2, xx[2u * l + 1u]);
+        const uint4 sm1 = (uint4(s) << uint4(31u, 30u, 29u, 28u)) & 0x80000000u;
+        const uint4 sm2 = (uint4(s) << uint4(27u, 26u, 25u, 24u)) & 0x80000000u;
+        const float4 w1 = as_type<float4>(as_type<uint4>(float4(grid[2u * idx])) ^ sm1);
+        const float4 w2 = as_type<float4>(as_type<uint4>(float4(grid[2u * idx + 1u])) ^ sm2);
+        const float v = dot(w1, xx[2u * l]) + dot(w2, xx[2u * l + 1u]);
         if (Kind == 0u) sum += v;
         else sum += (0.5f + float((scale >> (4u * (l >> 1u))) & 15u)) * v;
     }
@@ -2554,7 +2635,10 @@ template [[host_name("qw3_matvec_iq2_xs_fast")]] kernel qw3_matvec_iq2_fast_t qw
 template [[host_name("qw3_matvec_iq2_s_fast")]] kernel qw3_matvec_iq2_fast_t qw3_matvec_iq2_fast<2>;
 /* Amortize the 4/8 KiB lookup cache over eight SIMD groups on M5, without
  * increasing per-thread register work or changing either dot-product sum. */
+template [[host_name("qw3_matvec_iq2_xxs_sg8")]] kernel qw3_matvec_iq2_fast_t qw3_matvec_iq2_fast<0, 8>;
+template [[host_name("qw3_matvec_iq2_xxs_add_x0_sg8")]] kernel qw3_matvec_iq2_fast_t qw3_matvec_iq2_fast<0, 8, true>;
 template [[host_name("qw3_matvec_iq2_xs_sg8")]] kernel qw3_matvec_iq2_fast_t qw3_matvec_iq2_fast<1, 8>;
+template [[host_name("qw3_matvec_iq2_xs_add_x0_sg8")]] kernel qw3_matvec_iq2_fast_t qw3_matvec_iq2_fast<1, 8, true>;
 template [[host_name("qw3_matvec_iq2_s_sg8")]] kernel qw3_matvec_iq2_fast_t qw3_matvec_iq2_fast<2, 8>;
 template [[host_name("qw3_matvec_iq2_s_add_x0_sg8")]] kernel qw3_matvec_iq2_fast_t qw3_matvec_iq2_fast<2, 8, true>;
 
@@ -3304,31 +3388,30 @@ kernel void qw3_matvec_iq3_xxs(constant qw3_matvec_q8_0_args &args,
     sum = simd_sum(sum);
     if (tid == 0) out[row] = sum;
 }
-inline float4 qw3_iq3xxs_float_grid(ushort packed) {
-    constexpr float vals[8] = {4.0f, 12.0f, 20.0f, 28.0f, 36.0f, 44.0f, 52.0f, 62.0f};
+inline half4 qw3_iq3xxs_half_grid(ushort packed) {
+    constexpr half vals[8] = {4.0h, 12.0h, 20.0h, 28.0h, 36.0h, 44.0h, 52.0h, 62.0h};
     const uint g = uint(packed);
-    return float4(vals[g & 7u], vals[(g >> 3u) & 7u],
-                  vals[(g >> 6u) & 7u], vals[(g >> 9u) & 7u]);
+    return half4(vals[g & 7u], vals[(g >> 3u) & 7u],
+                 vals[(g >> 6u) & 7u], vals[(g >> 9u) & 7u]);
 }
 inline float qw3_iq3xxs_dot32_vector(device const uchar *blk,
                                     thread const float4 *xx,
-                                    threadgroup const float4 *grid,
+                                    threadgroup const half4 *grid,
                                     threadgroup const uchar *signs, uint ib) {
     const float d = float(*((device const half *)blk));
-    device const uchar *qs = blk + 2u + 8u * ib;
-    device const uchar *sp = blk + 66u + 4u * ib;
-    const uint packed = uint(sp[0]) | (uint(sp[1]) << 8u) |
-                        (uint(sp[2]) << 16u) | (uint(sp[3]) << 24u);
+    device const ushort *qs16 = (device const ushort *)(blk + 2u + 8u * ib);
+    device const ushort *sp16 = (device const ushort *)(blk + 66u + 4u * ib);
+    const uint packed = uint(sp16[0]) | (uint(sp16[1]) << 16u);
     const float db = d * (0.5f + float(packed >> 28u)) * 0.5f;
     float sum = 0.0f;
     for (uint l = 0; l < 4u; l++) {
+        const uint qpair = uint(qs16[l]);
         const uint s = uint(signs[(packed >> (7u * l)) & 127u]);
-        const float4 sign1 = select(float4(1.0f), float4(-1.0f),
-                                   (uint4(s) & uint4(1u, 2u, 4u, 8u)) != 0u);
-        const float4 sign2 = select(float4(1.0f), float4(-1.0f),
-                                   (uint4(s) & uint4(16u, 32u, 64u, 128u)) != 0u);
-        sum += dot(grid[uint(qs[2u * l])] * sign1, xx[2u * l]) +
-               dot(grid[uint(qs[2u * l + 1u])] * sign2, xx[2u * l + 1u]);
+        const uint4 sm1 = (uint4(s) << uint4(31u, 30u, 29u, 28u)) & 0x80000000u;
+        const uint4 sm2 = (uint4(s) << uint4(27u, 26u, 25u, 24u)) & 0x80000000u;
+        const float4 w1 = as_type<float4>(as_type<uint4>(float4(grid[qpair & 255u])) ^ sm1);
+        const float4 w2 = as_type<float4>(as_type<uint4>(float4(grid[qpair >> 8u])) ^ sm2);
+        sum += dot(w1, xx[2u * l]) + dot(w2, xx[2u * l + 1u]);
     }
     return db * sum;
 }
@@ -3346,13 +3429,13 @@ kernel void qw3_matvec_iq3_xxs_fast_tpl(
                                ushort lane [[thread_index_in_simdgroup]]) {
     (void)sh;
     /* Split quant blocks into 32-value units so all lanes participate, even
-     * for 5120 inputs (only 20 whole blocks). Pre-expanded float4 grid avoids
-     * inner-loop byte-to-float unpack overhead. */
-    threadgroup float4 grid[256];
+     * for 5120 inputs (only 20 whole blocks). Pre-expanded half4 grid halves
+     * threadgroup memory while remaining exact for integer magnitudes 4..62. */
+    threadgroup half4 grid[256];
     threadgroup uchar signs[128];
     const uint tid = uint(simd_idx) * 32u + uint(lane);
     for (uint i = tid; i < 256u; i += Simdgroups * 32u)
-        grid[i] = qw3_iq3xxs_float_grid(grid_table[i]);
+        grid[i] = qw3_iq3xxs_half_grid(grid_table[i]);
     for (uint i = tid; i < 128u; i += Simdgroups * 32u) signs[i] = sign_table[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint row0 = (group * Simdgroups + uint(simd_idx)) * 2u;
@@ -4295,15 +4378,16 @@ kernel void qw3_matvec_f32_fast(constant qw3_matvec_f32_args &args,
 }
 
 // One SIMD group computes a row. Each lane decodes eight weights per block.
-kernel void qw3_matvec_iq1(constant qw3_matvec_q8_0_args &args [[buffer(0)]],
-                           device const uchar *weights [[buffer(1)]],
-                           device const float *x [[buffer(2)]],
-                           device float *out [[buffer(3)]],
-                           device const ushort *grid [[buffer(4)]],
-                           uint group [[threadgroup_position_in_grid]],
-                           uint sg [[simdgroup_index_in_threadgroup]],
-                           uint groups_per_tg [[simdgroups_per_threadgroup]],
-                           uint lane [[thread_index_in_simdgroup]]) {
+template<bool AddX0 = false>
+kernel void qw3_matvec_iq1_tpl(constant qw3_matvec_q8_0_args &args [[buffer(0)]],
+                               device const uchar *weights [[buffer(1)]],
+                               device const float *x [[buffer(2)]],
+                               device float *out [[buffer(3)]],
+                               device const ushort *grid [[buffer(4)]],
+                               uint group [[threadgroup_position_in_grid]],
+                               uint sg [[simdgroup_index_in_threadgroup]],
+                               uint groups_per_tg [[simdgroups_per_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]]) {
     uint row = group * groups_per_tg + sg;
     if (row >= args.n_out) return;
     uint blocks = args.n_in / 256u;
@@ -4316,8 +4400,11 @@ kernel void qw3_matvec_iq1(constant qw3_matvec_q8_0_args &args [[buffer(0)]],
             sum += x[256u*k + 8u*lane + j] * qw3_iq1_weight(values, j);
     }
     sum = simd_sum(sum);
-    if (!lane) out[row] = sum;
+    if (!lane) out[row] = AddX0 ? (out[row] + sum) : sum;
 }
+typedef decltype(qw3_matvec_iq1_tpl<false>) qw3_matvec_iq1_t;
+template [[host_name("qw3_matvec_iq1")]] kernel qw3_matvec_iq1_t qw3_matvec_iq1_tpl<false>;
+template [[host_name("qw3_matvec_iq1_add_x0")]] kernel qw3_matvec_iq1_t qw3_matvec_iq1_tpl<true>;
 
 // Inkling uses 64-value NVFP4 blocks with four UE4M3 scales and E2M1 payloads.
 constant char qw3_nvfp4_twice_e2m1[16] = {

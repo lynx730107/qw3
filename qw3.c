@@ -16435,6 +16435,8 @@ static int qw3_metal_session_eval_dense_token(qw3_session *s, int token,
     const char *stage = "embedding";
     int layer = -1;
     const int profile = getenv("QW3_METAL_DENSE_PROFILE") != NULL;
+    const char *dn_pair_env = getenv("QW3_METAL_DENSE_DN_PAIR");
+    const int dn_pair = !dn_pair_env || strcmp(dn_pair_env, "0") != 0;
     const char *iq3_pair_env = getenv("QW3_METAL_DENSE_IQ3_S_PAIR");
     const int iq3_pair = !iq3_pair_env || strcmp(iq3_pair_env, "0") != 0;
     const char *iq4_pair_env = getenv("QW3_METAL_DENSE_IQ4_XS_PAIR");
@@ -16500,8 +16502,6 @@ static int qw3_metal_session_eval_dense_token(qw3_session *s, int token,
         } else {
             const uint32_t slot = (uint32_t)s->dn.linear_layer_map[il];
             stage = "DeltaNet projections";
-            const char *dn_pair_env = getenv("QW3_METAL_DENSE_DN_PAIR");
-            const int dn_pair = !dn_pair_env || strcmp(dn_pair_env, "0") != 0;
             int qkv_z_done = dn_pair &&
                 qw3_metal_session_matvec_dense_pair_x1_to_scratch(
                     s->metal,
@@ -16509,6 +16509,15 @@ static int qw3_metal_session_eval_dense_token(qw3_session *s, int token,
                     n_qkv, 0,
                     lw->linear_gate_proj->offset, lw->linear_gate_proj->type,
                     inner_n, n_qkv, n_embd);
+            const int ab_pair_done =
+                lw->linear_ssm_alpha->type == 8u &&
+                lw->linear_ssm_beta->type == 8u &&
+                qw3_metal_session_matvec_q8_0_pair_x1_to_scratch(
+                    s->metal,
+                    lw->linear_ssm_alpha->offset,
+                    lw->linear_ssm_beta->offset,
+                    n_embd, (uint32_t)spec->n_linear_v_heads,
+                    alpha_offset, beta_offset);
             ok = (qkv_z_done ||
                   (qw3_metal_session_matvec_quant_x1_to_scratch(
                        s->metal, lw->linear_qkv_proj->offset,
@@ -16517,16 +16526,17 @@ static int qw3_metal_session_eval_dense_token(qw3_session *s, int token,
                        s->metal, lw->linear_gate_proj->offset,
                        lw->linear_gate_proj->type, n_embd, inner_n,
                        n_qkv, NULL))) &&
-                 qw3_metal_session_matvec_quant_x1_to_scratch(
-                     s->metal, lw->linear_ssm_alpha->offset,
-                     lw->linear_ssm_alpha->type, n_embd,
-                     (uint32_t)spec->n_linear_v_heads,
-                     alpha_offset, NULL) &&
-                 qw3_metal_session_matvec_quant_x1_to_scratch(
-                     s->metal, lw->linear_ssm_beta->offset,
-                     lw->linear_ssm_beta->type, n_embd,
-                     (uint32_t)spec->n_linear_v_heads,
-                     beta_offset, NULL);
+                 (ab_pair_done ||
+                  (qw3_metal_session_matvec_quant_x1_to_scratch(
+                       s->metal, lw->linear_ssm_alpha->offset,
+                       lw->linear_ssm_alpha->type, n_embd,
+                       (uint32_t)spec->n_linear_v_heads,
+                       alpha_offset, NULL) &&
+                   qw3_metal_session_matvec_quant_x1_to_scratch(
+                       s->metal, lw->linear_ssm_beta->offset,
+                       lw->linear_ssm_beta->type, n_embd,
+                       (uint32_t)spec->n_linear_v_heads,
+                       beta_offset, NULL)));
             if (!ok) break;
             stage = "DeltaNet convolution";
             ok = qw3_metal_session_conv1d_step_from_scratch(
@@ -16629,6 +16639,10 @@ static int qw3_metal_session_eval_dense_token(qw3_session *s, int token,
                  s->metal, e->weights.output->offset, e->weights.output->type,
                  n_embd, (uint32_t)spec->n_vocab,
                  logits_mode == QW3_METAL_LOGITS_READ ? s->logits : NULL);
+        if (ok && logits_mode != QW3_METAL_LOGITS_READ) {
+            ok = qw3_metal_session_encode_argmax_logits(
+                s->metal, (uint32_t)spec->n_vocab);
+        }
     }
     if (ok) {
         stage = "command submission";

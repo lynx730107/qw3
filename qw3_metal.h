@@ -669,6 +669,7 @@ int qw3_metal_session_matvec_q5_k_x1_to_logits(qw3_metal_session *s,
                                                uint64_t tensor_offset,
                                                uint32_t n_in, uint32_t n_out,
                                                float *out);
+int qw3_metal_session_encode_argmax_logits(qw3_metal_session *s, uint32_t n);
 int qw3_metal_session_argmax_logits(qw3_metal_session *s, uint32_t n,
                                     uint32_t *idx_out, float *val_out);
 int qw3_metal_session_argmax_logits_repetition(qw3_metal_session *s,
