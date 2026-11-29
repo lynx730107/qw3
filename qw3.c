@@ -6467,8 +6467,8 @@ int qw3_session_sync_interruptible(qw3_session *s, const qw3_tokens *prompt,
             return -1;
         }
         const char *dense_batch_env = getenv("QW3_METAL_DENSE_PREFILL_BATCH");
-        int dense_batch = dense_batch_env ? atoi(dense_batch_env) : 256;
-        if (dense_batch > 256) dense_batch = 256;
+        int dense_batch = dense_batch_env ? atoi(dense_batch_env) : 512;
+        if (dense_batch > 512) dense_batch = 512;
         if (dense_batch < 1) dense_batch = 1;
         for (int i = common; i < prompt->len;) {
             if (should_interrupt && should_interrupt(ud)) goto interrupted;
@@ -15424,8 +15424,8 @@ qw3_metal_session_eval_prefill_batch_mode(qw3_session *s, const int *tokens,
             qw3_metal_session_get_state_info(s->metal, &state_info) &&
             state_info.kv_type != 2u;
         const char *dense_batch_env = getenv("QW3_METAL_DENSE_PREFILL_BATCH");
-        int dense_batch = dense_batch_env ? atoi(dense_batch_env) : 256;
-        if (dense_batch > 256) dense_batch = 256;
+        int dense_batch = dense_batch_env ? atoi(dense_batch_env) : 512;
+        if (dense_batch > 512) dense_batch = 512;
         if (dense_batch < 1) dense_batch = 1;
         for (int i = 0; i < n_tokens;) {
             int n = can_batch ? n_tokens - i : 1;
@@ -15931,6 +15931,7 @@ static int qw3_metal_session_eval_dense_prefill_batch(
         (uint32_t)spec->n_linear_v_heads;
     const uint32_t dense_dn_inner_offset = dense_dn_conv_offset + n_qkv;
     const uint32_t dense_dn_stride = dense_dn_inner_offset + inner_n;
+    int next_attn_norm_ready = 0;
     for (int il = 0; ok && il < spec->n_layer; il++) {
         const qw3_layer_weights *lw = &e->weights.layer[il];
         const int gate_batch = qw3_metal_dense_quant_batch_available(
@@ -15987,9 +15988,10 @@ static int qw3_metal_session_eval_dense_prefill_batch(
         if (ok && layer_batch)
             ok = qw3_metal_begin_dense_layer_commands();
         ok = ok && (!batch_linear_proj ||
-              (qw3_metal_session_batch_rmsnorm_weight_f32_x0_to_x1(
-                   s->metal, lw->attn_norm->offset, ntok,
-                   n_embd, QW3_RMS_EPS) &&
+              ((next_attn_norm_ready ||
+                qw3_metal_session_batch_rmsnorm_weight_f32_x0_to_x1_ex(
+                    s->metal, lw->attn_norm->offset, ntok,
+                    n_embd, QW3_RMS_EPS, 1)) &&
                qw3_metal_session_batch_dense_deltanet_projections_layout(
                    s->metal, lw->linear_qkv_proj->offset,
                    lw->linear_qkv_proj->type,
@@ -15999,9 +16001,10 @@ static int qw3_metal_session_eval_dense_prefill_batch(
                    dense_dn_qkv_offset, dense_dn_z_offset,
                    direct_dn_projections ? dense_dn_stride : 0))) &&
              (!batch_gqa_mask ||
-              (qw3_metal_session_batch_rmsnorm_weight_f32_x0_to_x1(
-                   s->metal, lw->attn_norm->offset, ntok,
-                   n_embd, QW3_RMS_EPS) &&
+              ((next_attn_norm_ready ||
+                qw3_metal_session_batch_rmsnorm_weight_f32_x0_to_x1_ex(
+                    s->metal, lw->attn_norm->offset, ntok,
+                    n_embd, QW3_RMS_EPS, 1)) &&
                qw3_metal_session_batch_dense_gqa_projections_layout(
                    s->metal, lw->attn_q_proj->offset,
                    lw->attn_q_proj->type,
@@ -16012,6 +16015,7 @@ static int qw3_metal_session_eval_dense_prefill_batch(
                    ntok, n_embd, qg_n, kv_n, batch_gqa_mask,
                    dense_gqa_qg_offset, dense_gqa_k_offset, dense_gqa_v_offset,
                    direct_gqa_projections ? dense_gqa_stride : 0)));
+        next_attn_norm_ready = 0;
         if (ok && full_batch_gqa && !direct_gqa_projections) {
             stage = "stage dense GQA projections";
             ok = qw3_metal_session_stage_dense_gqa_projections(
@@ -16060,17 +16064,12 @@ static int qw3_metal_session_eval_dense_prefill_batch(
                 dense_gqa_stride);
         }
         if (ok && full_batch_gqa) {
-            stage = "batch dense GQA output";
-            ok = qw3_metal_session_batch_dense_gqa_output_add_layout(
+            stage = "batch dense GQA output + FFN norm";
+            ok = qw3_metal_session_batch_dense_gqa_output_residual_rmsnorm_layout(
                 s->metal, lw->attn_o_proj->offset,
                 lw->attn_o_proj->type, ntok, q_n, n_embd,
-                dense_gqa_inner_offset, direct_output ? dense_gqa_stride : 0);
-        }
-        if (ok && full_batch_gqa) {
-            stage = "batch dense GQA FFN norm";
-            ok = qw3_metal_session_batch_rmsnorm_weight_f32_x0_to_x1(
-                s->metal, lw->ffn_norm->offset, ntok,
-                n_embd, QW3_RMS_EPS);
+                dense_gqa_inner_offset, direct_output ? dense_gqa_stride : 0,
+                lw->ffn_norm->offset, QW3_RMS_EPS, 1);
         }
         if (ok && full_batch_deltanet) {
             stage = "stage dense DeltaNet projections";
@@ -16122,17 +16121,12 @@ static int qw3_metal_session_eval_dense_prefill_batch(
                 dense_dn_stride);
         }
         if (ok && full_batch_deltanet) {
-            stage = "batch dense DeltaNet output";
-            ok = qw3_metal_session_batch_dense_gqa_output_add_layout(
+            stage = "batch dense DeltaNet output + FFN norm";
+            ok = qw3_metal_session_batch_dense_gqa_output_residual_rmsnorm_layout(
                 s->metal, lw->linear_ssm_out->offset,
                 lw->linear_ssm_out->type, ntok, inner_n, n_embd,
-                dense_dn_inner_offset, direct_output ? dense_dn_stride : 0);
-        }
-        if (ok && full_batch_deltanet) {
-            stage = "batch dense DeltaNet FFN norm";
-            ok = qw3_metal_session_batch_rmsnorm_weight_f32_x0_to_x1(
-                s->metal, lw->ffn_norm->offset, ntok,
-                n_embd, QW3_RMS_EPS);
+                dense_dn_inner_offset, direct_output ? dense_dn_stride : 0,
+                lw->ffn_norm->offset, QW3_RMS_EPS, 1);
         }
         if (ok && !layer_batch) {
             stage = "begin layer commands";
@@ -16312,12 +16306,19 @@ static int qw3_metal_session_eval_dense_prefill_batch(
         const double attention_done = profile ? qw3_now_sec() : 0.0;
         if (ok && batch_ffn) {
             stage = "batch FFN";
-            ok = qw3_metal_session_batch_dense_ffn_mixed(
+            const int fuse_next_norm = down_batch && (il + 1 < spec->n_layer);
+            const uint64_t next_norm_offset = fuse_next_norm ?
+                e->weights.layer[il + 1].attn_norm->offset : 0u;
+            ok = qw3_metal_session_batch_dense_ffn_mixed_next_norm(
                 s->metal, lw->ffn_gate->offset,
                 lw->ffn_gate->type,
                 lw->ffn_up->offset, lw->ffn_up->type,
                 lw->ffn_down->offset, lw->ffn_down->type,
-                ntok, n_embd, n_ff);
+                ntok, n_embd, n_ff,
+                next_norm_offset, QW3_RMS_EPS, 1);
+            if (ok && fuse_next_norm) {
+                next_attn_norm_ready = 1;
+            }
         }
         if (ok && batch_ffn && !down_batch) {
             stage = "mixed FFN tokenwise down";

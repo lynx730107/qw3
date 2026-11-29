@@ -63,11 +63,13 @@ static id<MTLBuffer> g_iq2xxs_kgrid_buffer;
 static id<MTLBuffer> g_iq2xs_kgrid_buffer;
 static id<MTLBuffer> g_iq2s_kgrid_buffer;
 static id<MTLBuffer> g_iq3xxs_kgrid_buffer;
+static id<MTLBuffer> g_iq3xxs_expanded_kgrid_buffer;
 static id<MTLLibrary> g_library;
 static id<MTLComputePipelineState> g_rmsnorm_plain_pipeline;
 static id<MTLComputePipelineState> g_rmsnorm_weight_f32_pipeline;
 static id<MTLComputePipelineState> g_rmsnorm_weight_f32_rows_pipeline;
 static id<MTLComputePipelineState> g_rmsnorm_weight_f32_rows_to_out_pipeline;
+static id<MTLComputePipelineState> g_rmsnorm_weight_f32_rows_to_f16_pipeline;
 static id<MTLComputePipelineState> g_embed_q8_0_pipeline;
 static id<MTLComputePipelineState> g_embed_q8_0_batch_pipeline;
 static id<MTLComputePipelineState> g_embed_q3_k_pipeline;
@@ -280,7 +282,23 @@ static id<MTLComputePipelineState> g_deltanet_gated_rmsnorm_pipeline;
 static id<MTLComputePipelineState> g_residual_rmsnorm_weight_f32_pipeline;
 static id<MTLComputePipelineState> g_residual_rmsnorm_update_x0_pipeline;
 static id<MTLComputePipelineState> g_residual_rmsnorm_batch_update_x0_pipeline;
+static id<MTLComputePipelineState> g_residual_rmsnorm_batch_update_x0_f16_pipeline;
 static id<MTLComputePipelineState> g_silu_mul_pipeline;
+static id<MTLComputePipelineState> g_silu_mul_to_f16_pipeline;
+static id<MTLComputePipelineState> g_matmul_q8_0_nax_f16_pipeline;
+static id<MTLComputePipelineState> g_matmul_q8_0_nax_n64_f16_pipeline;
+static id<MTLComputePipelineState> g_matmul_q8_0_nax_n128_f16_pipeline;
+static id<MTLComputePipelineState> g_matmul_q2_k_mpp_staged128_f16_pipeline;
+static id<MTLComputePipelineState> g_matmul_q3_k_mpp_staged128_f16_pipeline;
+static id<MTLComputePipelineState> g_matmul_q4_q5_k_mpp_staged128_f16_pipeline;
+static id<MTLComputePipelineState> g_matmul_q6_k_mpp_staged128_f16_pipeline;
+static id<MTLComputePipelineState> g_matmul_iq1_mpp_staged128_f16_pipeline;
+static id<MTLComputePipelineState> g_matmul_iq2_xxs_mpp_staged128_f16_pipeline;
+static id<MTLComputePipelineState> g_matmul_iq2_xs_mpp_staged128_f16_pipeline;
+static id<MTLComputePipelineState> g_matmul_iq2_s_mpp_staged128_f16_pipeline;
+static id<MTLComputePipelineState> g_matmul_iq3_xxs_mpp_staged128_f16_pipeline;
+static id<MTLComputePipelineState> g_matmul_iq3_s_mpp_staged128_k64_f16_pipeline;
+static id<MTLComputePipelineState> g_matmul_iq4_xs_mpp_staged128_f16_pipeline;
 static id<MTLComputePipelineState> g_round_f16_inplace_pipeline;
 static id<MTLComputePipelineState> g_copy_rows_pipeline;
 static id<MTLComputePipelineState> g_scale_pipeline;
@@ -630,12 +648,14 @@ static int qw3_metal_finish_command_buffer(id<MTLCommandBuffer> cb,
 @property(nonatomic, strong) id<MTLBuffer> prefillTokens;
 @property(nonatomic, strong) id<MTLBuffer> prefillX0;
 @property(nonatomic, strong) id<MTLBuffer> prefillX1;
+@property(nonatomic, strong) id<MTLBuffer> prefillX1F16;
 @property(nonatomic, strong) id<MTLBuffer> prefillScratch;
 @property(nonatomic) BOOL densePrefill;
 @property(nonatomic, strong) id<MTLBuffer> denseBatchCount;
 @property(nonatomic, strong) id<MTLBuffer> denseBatchPairIds;
 @property(nonatomic, strong) id<MTLBuffer> denseBatchBlockIds;
 @property(nonatomic, strong) id<MTLBuffer> denseBatchGate;
+@property(nonatomic, strong) id<MTLBuffer> denseBatchGateF16;
 @property(nonatomic, strong) id<MTLBuffer> denseBatchUp;
 @property(nonatomic, strong) id<MTLBuffer> denseBatchDown;
 @property(nonatomic, strong) id<MTLBuffer> denseBatchQkv;
@@ -1175,6 +1195,9 @@ static int qw3_metal_compile_kernels(void) {
                 [[error localizedDescription] UTF8String]);
         return 0;
     }
+    fn = [g_library newFunctionWithName:@"qw3_rmsnorm_weight_f32_rows_to_f16"];
+    g_rmsnorm_weight_f32_rows_to_f16_pipeline = fn ?
+        [g_device newComputePipelineStateWithFunction:fn error:&error] : nil;
     fn = [g_library newFunctionWithName:@"qw3_embed_q8_0"];
     if (!fn) {
         fprintf(stderr, "qw3: Metal function qw3_embed_q8_0 not found\n");
@@ -2017,6 +2040,42 @@ static int qw3_metal_compile_kernels(void) {
             if (g_matmul_iq3_s_mpp_staged128_k64_pipeline.maxTotalThreadsPerThreadgroup < 128u)
                 g_matmul_iq3_s_mpp_staged128_k64_pipeline = nil;
         }
+        g_matmul_q2_k_mpp_staged128_f16_pipeline = nil;
+        g_matmul_q3_k_mpp_staged128_f16_pipeline = nil;
+        g_matmul_q4_q5_k_mpp_staged128_f16_pipeline = nil;
+        g_matmul_q6_k_mpp_staged128_f16_pipeline = nil;
+        g_matmul_iq1_mpp_staged128_f16_pipeline = nil;
+        g_matmul_iq2_xxs_mpp_staged128_f16_pipeline = nil;
+        g_matmul_iq2_xs_mpp_staged128_f16_pipeline = nil;
+        g_matmul_iq2_s_mpp_staged128_f16_pipeline = nil;
+        g_matmul_iq3_xxs_mpp_staged128_f16_pipeline = nil;
+        g_matmul_iq3_s_mpp_staged128_k64_f16_pipeline = nil;
+        g_matmul_iq4_xs_mpp_staged128_f16_pipeline = nil;
+        if ((fn = [g_library newFunctionWithName:@"qw3_matmul_q2_k_mpp_staged128_f16"]))
+            g_matmul_q2_k_mpp_staged128_f16_pipeline = [g_device newComputePipelineStateWithFunction:fn error:&error];
+        if ((fn = [g_library newFunctionWithName:@"qw3_matmul_q3_k_mpp_staged128_f16"]))
+            g_matmul_q3_k_mpp_staged128_f16_pipeline = [g_device newComputePipelineStateWithFunction:fn error:&error];
+        if ((fn = [g_library newFunctionWithName:@"qw3_matmul_q4_q5_k_mpp_staged128_f16"]))
+            g_matmul_q4_q5_k_mpp_staged128_f16_pipeline = [g_device newComputePipelineStateWithFunction:fn error:&error];
+        if ((fn = [g_library newFunctionWithName:@"qw3_matmul_q6_k_mpp_staged128_f16"]))
+            g_matmul_q6_k_mpp_staged128_f16_pipeline = [g_device newComputePipelineStateWithFunction:fn error:&error];
+        if ((fn = [g_library newFunctionWithName:@"qw3_matmul_iq1_mpp_staged128_f16"]))
+            g_matmul_iq1_mpp_staged128_f16_pipeline = [g_device newComputePipelineStateWithFunction:fn error:&error];
+        if ((fn = [g_library newFunctionWithName:@"qw3_matmul_iq2_xxs_mpp_staged128_f16"]))
+            g_matmul_iq2_xxs_mpp_staged128_f16_pipeline = [g_device newComputePipelineStateWithFunction:fn error:&error];
+        if ((fn = [g_library newFunctionWithName:@"qw3_matmul_iq2_xs_mpp_staged128_f16"]))
+            g_matmul_iq2_xs_mpp_staged128_f16_pipeline = [g_device newComputePipelineStateWithFunction:fn error:&error];
+        if ((fn = [g_library newFunctionWithName:@"qw3_matmul_iq2_s_mpp_staged128_f16"]))
+            g_matmul_iq2_s_mpp_staged128_f16_pipeline = [g_device newComputePipelineStateWithFunction:fn error:&error];
+        if ((fn = [g_library newFunctionWithName:@"qw3_matmul_iq3_xxs_mpp_staged128_f16"]))
+            g_matmul_iq3_xxs_mpp_staged128_f16_pipeline = [g_device newComputePipelineStateWithFunction:fn error:&error];
+        if ((fn = [g_library newFunctionWithName:@"qw3_matmul_iq3_s_mpp_staged128_k64_f16"]))
+            g_matmul_iq3_s_mpp_staged128_k64_f16_pipeline = [g_device newComputePipelineStateWithFunction:fn error:&error];
+        if (g_matmul_iq3_s_mpp_staged128_k64_f16_pipeline &&
+            g_matmul_iq3_s_mpp_staged128_k64_f16_pipeline.maxTotalThreadsPerThreadgroup < 128u)
+            g_matmul_iq3_s_mpp_staged128_k64_f16_pipeline = nil;
+        if ((fn = [g_library newFunctionWithName:@"qw3_matmul_iq4_xs_mpp_staged128_f16"]))
+            g_matmul_iq4_xs_mpp_staged128_f16_pipeline = [g_device newComputePipelineStateWithFunction:fn error:&error];
         fn = [g_library newFunctionWithName:@"qw3_moe_iq3_s_prefill_mapped_mpp"];
         if (fn) {
             g_moe_iq3_s_prefill_mapped_mpp_pipeline =
@@ -2899,6 +2958,9 @@ static int qw3_metal_compile_kernels(void) {
                 [[error localizedDescription] UTF8String]);
         return 0;
     }
+    fn = [g_library newFunctionWithName:@"qw3_residual_rmsnorm_batch_update_x0_f16"];
+    g_residual_rmsnorm_batch_update_x0_f16_pipeline = fn ?
+        [g_device newComputePipelineStateWithFunction:fn error:&error] : nil;
     fn = [g_library newFunctionWithName:@"qw3_round_f16_inplace"];
     if (fn) {
         g_round_f16_inplace_pipeline =
@@ -2921,6 +2983,9 @@ static int qw3_metal_compile_kernels(void) {
                 [[error localizedDescription] UTF8String]);
         return 0;
     }
+    fn = [g_library newFunctionWithName:@"qw3_silu_mul_to_f16"];
+    g_silu_mul_to_f16_pipeline = fn ?
+        [g_device newComputePipelineStateWithFunction:fn error:&error] : nil;
     fn = [g_library newFunctionWithName:@"qw3_scale"];
     if (!fn) {
         fprintf(stderr, "qw3: Metal function qw3_scale not found\n");
@@ -3752,7 +3817,7 @@ static int qw3_metal_session_ensure_flash_attn_buffers(QW3MetalSessionObj *obj,
         obj.flashAttnPad = qw3_metal_new_private_buffer(pad_bytes);
         if (!obj.flashAttnPad) return 0;
     }
-    if (!refresh) return 1;
+    if (!refresh) return 3;
 
     const char *gpu_mask_env = getenv("QW3_METAL_GQA_FLASH_GPU_MASK");
     const int gpu_mask =
@@ -3813,6 +3878,25 @@ static id<MTLBuffer> qw3_metal_iq3s_expanded_kgrid_buffer(void) {
                                   options:MTLResourceStorageModeShared];
     }
     return g_iq3s_expanded_kgrid_buffer;
+}
+
+static id<MTLBuffer> qw3_metal_iq3xxs_expanded_kgrid_buffer(void) {
+    if (!g_device) return nil;
+    if (!g_iq3xxs_expanded_kgrid_buffer) {
+        __fp16 grid[256 * 4];
+        for (uint32_t i = 0; i < 256; ++i) {
+            const uint16_t packed = qw3_iq3xxs_kgrid[i];
+            for (uint32_t j = 0; j < 4; ++j) {
+                const uint32_t k = (packed >> (3 * j)) & 7u;
+                grid[4 * i + j] = (__fp16)(float)((k << 3u) + 4u + (k == 7u ? 2u : 0u));
+            }
+        }
+        g_iq3xxs_expanded_kgrid_buffer =
+            [g_device newBufferWithBytes:grid
+                                   length:sizeof(grid)
+                                  options:MTLResourceStorageModeShared];
+    }
+    return g_iq3xxs_expanded_kgrid_buffer;
 }
 
 static int qw3_metal_dense_iq_buffers(id<MTLBuffer> *signs,
@@ -6088,6 +6172,10 @@ static int qw3_metal_session_ensure_prefill_buffers(QW3MetalSessionObj *obj,
     if (x1_bytes && (!obj.prefillX1 || obj.prefillX1.length < x1_bytes)) {
         obj.prefillX1 = qw3_metal_new_private_buffer(x1_bytes);
     }
+    const uint64_t x1_f16_bytes = x1_bytes / 2u;
+    if (x1_f16_bytes && (!obj.prefillX1F16 || obj.prefillX1F16.length < x1_f16_bytes)) {
+        obj.prefillX1F16 = qw3_metal_new_private_buffer(x1_f16_bytes);
+    }
     if (!obj.prefillTokens ||
         (x0_bytes && !obj.prefillX0) ||
         (x1_bytes && !obj.prefillX1)) {
@@ -6938,13 +7026,45 @@ int qw3_metal_dense_prefill_strided_enabled(uint32_t type, uint32_t n_tokens) {
     }
 }
 
+static int qw3_metal_dense_f16_x1_enabled(uint32_t n_tokens) {
+    const char *env = getenv("QW3_METAL_DENSE_PREFILL_F16_ACT");
+    if (env && strcmp(env, "0") == 0) return 0;
+    return g_metal4_tensor_api_enabled &&
+        n_tokens >= 128u && (n_tokens % 128u) == 0u &&
+        qw3_metal_staged128_enabled() &&
+        g_rmsnorm_weight_f32_rows_to_f16_pipeline != nil &&
+        g_residual_rmsnorm_batch_update_x0_f16_pipeline != nil;
+}
+
+static int qw3_metal_dense_type_has_f16_staged128(uint32_t type, uint32_t n_tokens) {
+    if (!qw3_metal_dense_f16_x1_enabled(n_tokens)) return 0;
+    switch (type) {
+        case 10u: return g_matmul_q2_k_mpp_staged128_f16_pipeline != nil && getenv("QW3_METAL_Q2_K_BATCH4") == NULL;
+        case 11u: return g_matmul_q3_k_mpp_staged128_f16_pipeline != nil && getenv("QW3_METAL_Q3_K_BATCH4") == NULL;
+        case 12u: case 13u: return g_matmul_q4_q5_k_mpp_staged128_f16_pipeline != nil;
+        case 14u: return g_matmul_q6_k_mpp_staged128_f16_pipeline != nil;
+        case 16u: return g_matmul_iq2_xxs_mpp_staged128_f16_pipeline != nil;
+        case 17u: return g_matmul_iq2_xs_mpp_staged128_f16_pipeline != nil;
+        case 18u: return g_matmul_iq3_xxs_mpp_staged128_f16_pipeline != nil && getenv("QW3_METAL_IQ3_XXS_BATCH4") == NULL;
+        case 19u: case 29u: return g_matmul_iq1_mpp_staged128_f16_pipeline != nil;
+        case 21u: {
+            const char *k64_env = getenv("QW3_METAL_DENSE_PREFILL_K64");
+            return g_matmul_iq3_s_mpp_staged128_k64_f16_pipeline != nil &&
+                (!k64_env || strcmp(k64_env, "0") != 0);
+        }
+        case 22u: return g_matmul_iq2_s_mpp_staged128_f16_pipeline != nil && getenv("QW3_METAL_IQ2_S_BATCH4") == NULL;
+        case 23u: return g_matmul_iq4_xs_mpp_staged128_f16_pipeline != nil;
+        default: return 0;
+    }
+}
+
 /* The mapped MoE kernels also handle a single expert with identity pair IDs. */
-static int qw3_metal_encode_dense_batch_matmul_strided(
+static int qw3_metal_encode_dense_batch_matmul_strided_ex(
     QW3MetalSessionObj *obj, id<MTLCommandBuffer> cb,
     uint64_t tensor_offset, uint32_t tensor_type, uint32_t n_tokens,
     uint32_t n_in, uint32_t n_out, id<MTLBuffer> src, id<MTLBuffer> dst,
     uint32_t in_offset, uint32_t in_stride,
-    uint32_t out_offset, uint32_t out_stride) {
+    uint32_t out_offset, uint32_t out_stride, int src_is_f16) {
     if (!obj || !cb || !src || !dst || !n_tokens || !n_in || !n_out ||
         (n_in % 256u) != 0 ||
         (tensor_type != 10u && tensor_type != 11u && tensor_type != 12u &&
@@ -6957,7 +7077,7 @@ static int qw3_metal_encode_dense_batch_matmul_strided(
         out_offset > out_stride || n_out > out_stride - out_offset) return 0;
     const uint32_t staged_tiles = 1u + (n_tokens - 1u) / 128u;
     const uint64_t x_bytes = ((uint64_t)(n_tokens - 1u) * in_stride +
-                             in_offset + n_in) * sizeof(float);
+                             in_offset + n_in) * (src_is_f16 ? sizeof(uint16_t) : sizeof(float));
     const uint64_t out_bytes = ((uint64_t)(n_tokens - 1u) * out_stride +
                                out_offset + n_out) * sizeof(float);
     const uint64_t row_bytes = tensor_type == 20u ?
@@ -6993,10 +7113,12 @@ static int qw3_metal_encode_dense_batch_matmul_strided(
         const int use_staged128 = qw3_metal_dense_staged_rows(n_tokens) &&
             g_matmul_q4_q5_k_mpp_staged128_pipeline &&
             qw3_metal_staged128_enabled();
+        id<MTLComputePipelineState> pipe = (src_is_f16 && use_staged128 && g_matmul_q4_q5_k_mpp_staged128_f16_pipeline) ?
+            g_matmul_q4_q5_k_mpp_staged128_f16_pipeline :
+            (use_staged128 ? g_matmul_q4_q5_k_mpp_staged128_pipeline : g_matmul_q4_q5_k_mpp_pipeline);
+        if (src_is_f16 && pipe != g_matmul_q4_q5_k_mpp_staged128_f16_pipeline) return 0;
         id<MTLComputeCommandEncoder> enc = qw3_metal_compute_encoder(cb);
-        [enc setComputePipelineState:use_staged128 ?
-            g_matmul_q4_q5_k_mpp_staged128_pipeline :
-            g_matmul_q4_q5_k_mpp_pipeline];
+        [enc setComputePipelineState:pipe];
         [enc setBytes:&args length:sizeof(args) atIndex:0];
         [enc setBuffer:weights offset:(NSUInteger)inner atIndex:1];
         [enc setBuffer:src offset:0 atIndex:2];
@@ -7018,15 +7140,18 @@ static int qw3_metal_encode_dense_batch_matmul_strided(
         const int use_staged128 = use_mpp && qw3_metal_dense_staged_rows(n_tokens) &&
             g_matmul_q3_k_mpp_staged128_pipeline &&
             qw3_metal_staged128_enabled();
+        id<MTLComputePipelineState> pipe = (src_is_f16 && use_staged128 && g_matmul_q3_k_mpp_staged128_f16_pipeline) ?
+            g_matmul_q3_k_mpp_staged128_f16_pipeline :
+            (use_staged128 ? g_matmul_q3_k_mpp_staged128_pipeline :
+             (use_mpp ? g_matmul_q3_k_mpp_pipeline : g_matmul_q3_k_batch4_pipeline));
+        if (src_is_f16 && pipe != g_matmul_q3_k_mpp_staged128_f16_pipeline) return 0;
         struct {
             uint32_t n_in, n_out, row_bytes, n_tokens;
             uint32_t in_offset, in_stride, out_offset, out_stride;
         } args = {n_in, n_out, (uint32_t)row_bytes, n_tokens,
                   in_offset, in_stride, out_offset, out_stride};
         id<MTLComputeCommandEncoder> enc = qw3_metal_compute_encoder(cb);
-        [enc setComputePipelineState:use_staged128 ?
-            g_matmul_q3_k_mpp_staged128_pipeline : (use_mpp ?
-            g_matmul_q3_k_mpp_pipeline : g_matmul_q3_k_batch4_pipeline)];
+        [enc setComputePipelineState:pipe];
         [enc setBytes:&args length:sizeof(args) atIndex:0];
         [enc setBuffer:weights offset:(NSUInteger)inner atIndex:1];
         [enc setBuffer:src offset:0 atIndex:2];
@@ -7049,15 +7174,18 @@ static int qw3_metal_encode_dense_batch_matmul_strided(
         const int use_staged128 = use_mpp && qw3_metal_dense_staged_rows(n_tokens) &&
             g_matmul_q2_k_mpp_staged128_pipeline &&
             qw3_metal_staged128_enabled();
+        id<MTLComputePipelineState> pipe = (src_is_f16 && use_staged128 && g_matmul_q2_k_mpp_staged128_f16_pipeline) ?
+            g_matmul_q2_k_mpp_staged128_f16_pipeline :
+            (use_staged128 ? g_matmul_q2_k_mpp_staged128_pipeline :
+             (use_mpp ? g_matmul_q2_k_mpp_pipeline : g_matmul_q2_k_batch4_pipeline));
+        if (src_is_f16 && pipe != g_matmul_q2_k_mpp_staged128_f16_pipeline) return 0;
         struct {
             uint32_t n_in, n_out, row_bytes, n_tokens;
             uint32_t in_offset, in_stride, out_offset, out_stride;
         } args = {n_in, n_out, (uint32_t)row_bytes, n_tokens,
                   in_offset, in_stride, out_offset, out_stride};
         id<MTLComputeCommandEncoder> enc = qw3_metal_compute_encoder(cb);
-        [enc setComputePipelineState:use_staged128 ?
-            g_matmul_q2_k_mpp_staged128_pipeline : (use_mpp ?
-            g_matmul_q2_k_mpp_pipeline : g_matmul_q2_k_batch4_pipeline)];
+        [enc setComputePipelineState:pipe];
         [enc setBytes:&args length:sizeof(args) atIndex:0];
         [enc setBuffer:weights offset:(NSUInteger)inner atIndex:1];
         [enc setBuffer:src offset:0 atIndex:2];
@@ -7072,7 +7200,7 @@ static int qw3_metal_encode_dense_batch_matmul_strided(
         return 1;
     }
     if (tensor_type == 20u) {
-        if (!weights || !g_matmul_iq4_nl_mpp_pipeline ||
+        if (src_is_f16 || !weights || !g_matmul_iq4_nl_mpp_pipeline ||
             n_tokens < 16u) return 0;
         struct {
             uint32_t n_in, n_out, row_bytes, n_tokens;
@@ -7097,13 +7225,17 @@ static int qw3_metal_encode_dense_batch_matmul_strided(
             n_tokens < 16u) return 0;
         const bool s128 = qw3_metal_dense_staged_rows(n_tokens) &&
             g_matmul_q6_k_mpp_staged128_pipeline && qw3_metal_staged128_enabled();
+        id<MTLComputePipelineState> pipe = (src_is_f16 && s128 && g_matmul_q6_k_mpp_staged128_f16_pipeline) ?
+            g_matmul_q6_k_mpp_staged128_f16_pipeline :
+            (s128 ? g_matmul_q6_k_mpp_staged128_pipeline : g_matmul_q6_k_mpp_pipeline);
+        if (src_is_f16 && pipe != g_matmul_q6_k_mpp_staged128_f16_pipeline) return 0;
         struct {
             uint32_t n_in, n_out, row_bytes, n_tokens;
             uint32_t in_offset, in_stride, out_offset, out_stride;
         } args = {n_in, n_out, (uint32_t)row_bytes, n_tokens,
                   in_offset, in_stride, out_offset, out_stride};
         id<MTLComputeCommandEncoder> enc = qw3_metal_compute_encoder(cb);
-        [enc setComputePipelineState:s128 ? g_matmul_q6_k_mpp_staged128_pipeline : g_matmul_q6_k_mpp_pipeline];
+        [enc setComputePipelineState:pipe];
         [enc setBytes:&args length:sizeof(args) atIndex:0];
         [enc setBuffer:weights offset:(NSUInteger)inner atIndex:1];
         [enc setBuffer:src offset:0 atIndex:2];
@@ -7119,15 +7251,18 @@ static int qw3_metal_encode_dense_batch_matmul_strided(
     if (iq1 || tensor_type == 16u || tensor_type == 17u) {
         id<MTLBuffer> signs = nil, grid = nil;
         id<MTLComputePipelineState> base_pipeline = g_matmul_iq1_mpp_pipeline;
-        id<MTLComputePipelineState> staged_pipeline = g_matmul_iq1_mpp_staged128_pipeline;
+        id<MTLComputePipelineState> staged_pipeline = src_is_f16 ?
+            g_matmul_iq1_mpp_staged128_f16_pipeline : g_matmul_iq1_mpp_staged128_pipeline;
         if (!iq1) {
             base_pipeline = tensor_type == 16u ?
                 g_matmul_iq2_xxs_mpp_pipeline : g_matmul_iq2_xs_mpp_pipeline;
             staged_pipeline = tensor_type == 16u ?
-                g_matmul_iq2_xxs_mpp_staged128_pipeline : g_matmul_iq2_xs_mpp_staged128_pipeline;
+                (src_is_f16 ? g_matmul_iq2_xxs_mpp_staged128_f16_pipeline : g_matmul_iq2_xxs_mpp_staged128_pipeline) :
+                (src_is_f16 ? g_matmul_iq2_xs_mpp_staged128_f16_pipeline : g_matmul_iq2_xs_mpp_staged128_pipeline);
         }
         const int use_staged128 = qw3_metal_dense_staged_rows(n_tokens) &&
             staged_pipeline && qw3_metal_staged128_enabled();
+        if (src_is_f16 && !use_staged128) return 0;
         id<MTLComputePipelineState> pipeline = use_staged128 ? staged_pipeline : base_pipeline;
         if (!weights || !pipeline || n_tokens < 16u ||
             !qw3_metal_dense_iq_buffers(&signs,
@@ -7178,20 +7313,27 @@ static int qw3_metal_encode_dense_batch_matmul_strided(
         }
         const int use_staged128 = tensor_type == 18u && use_mpp &&
             qw3_metal_dense_staged_rows(n_tokens) &&
-            g_matmul_iq3_xxs_mpp_staged128_pipeline &&
+            (src_is_f16 ? g_matmul_iq3_xxs_mpp_staged128_f16_pipeline : g_matmul_iq3_xxs_mpp_staged128_pipeline) &&
             qw3_metal_staged128_enabled();
         const int use_iq2s_staged128 = tensor_type == 22u && use_mpp &&
             qw3_metal_dense_staged_rows(n_tokens) &&
-            g_matmul_iq2_s_mpp_staged128_pipeline &&
+            (src_is_f16 ? g_matmul_iq2_s_mpp_staged128_f16_pipeline : g_matmul_iq2_s_mpp_staged128_pipeline) &&
             qw3_metal_staged128_enabled();
+        if (src_is_f16 && !use_staged128 && !use_iq2s_staged128) return 0;
         if (use_staged128)
-            pipeline = g_matmul_iq3_xxs_mpp_staged128_pipeline;
+            pipeline = src_is_f16 ? g_matmul_iq3_xxs_mpp_staged128_f16_pipeline :
+                                    g_matmul_iq3_xxs_mpp_staged128_pipeline;
         else if (use_iq2s_staged128)
-            pipeline = g_matmul_iq2_s_mpp_staged128_pipeline;
+            pipeline = src_is_f16 ? g_matmul_iq2_s_mpp_staged128_f16_pipeline :
+                                    g_matmul_iq2_s_mpp_staged128_pipeline;
         if (!weights || !pipeline ||
             !qw3_metal_dense_iq_buffers(tensor_type == 18u ? &signs : NULL,
                 NULL, tensor_type == 22u ? &grid : NULL,
                 tensor_type == 18u ? &grid : NULL)) return 0;
+        if (use_staged128) {
+            grid = qw3_metal_iq3xxs_expanded_kgrid_buffer();
+            if (!grid) return 0;
+        }
         struct {
             uint32_t n_in, n_out, row_bytes, n_tokens;
             uint32_t in_offset, in_stride, out_offset, out_stride;
@@ -7219,8 +7361,9 @@ static int qw3_metal_encode_dense_batch_matmul_strided(
     if (tensor_type == 23u && n_tokens >= 16u &&
         g_matmul_iq4_xs_mpp_pipeline) {
         const int use_staged128 = qw3_metal_dense_staged_rows(n_tokens) &&
-            g_matmul_iq4_xs_mpp_staged128_pipeline &&
+            (src_is_f16 ? g_matmul_iq4_xs_mpp_staged128_f16_pipeline : g_matmul_iq4_xs_mpp_staged128_pipeline) &&
             qw3_metal_staged128_enabled();
+        if (src_is_f16 && !use_staged128) return 0;
         struct {
             uint32_t n_in, n_out, row_bytes, n_tokens;
             uint32_t in_offset, in_stride, out_offset, out_stride;
@@ -7229,7 +7372,7 @@ static int qw3_metal_encode_dense_batch_matmul_strided(
         id<MTLComputeCommandEncoder> direct =
             qw3_metal_compute_encoder(cb);
         id<MTLComputePipelineState> selected_pipeline = use_staged128 ?
-            g_matmul_iq4_xs_mpp_staged128_pipeline :
+            (src_is_f16 ? g_matmul_iq4_xs_mpp_staged128_f16_pipeline : g_matmul_iq4_xs_mpp_staged128_pipeline) :
             g_matmul_iq4_xs_mpp_pipeline;
         const uint32_t columns = use_staged128 ?
             QW3_METAL_STAGED128_COLUMNS(selected_pipeline) : 64u;
@@ -7268,10 +7411,15 @@ static int qw3_metal_encode_dense_batch_matmul_strided(
             g_matmul_iq3_s_mpp_staged128_pipeline :
             g_matmul_iq3_s_mpp_pipeline;
         const char *k64_env = getenv("QW3_METAL_DENSE_PREFILL_K64");
-        if (use_staged128 && g_matmul_iq3_s_mpp_staged128_k64_pipeline &&
+        if (use_staged128 &&
             qw3_metal_dense_prefill_fast_enabled(n_tokens) &&
-            (!k64_env || strcmp(k64_env, "0") != 0))
-            selected_pipeline = g_matmul_iq3_s_mpp_staged128_k64_pipeline;
+            (!k64_env || strcmp(k64_env, "0") != 0)) {
+            if (src_is_f16 && g_matmul_iq3_s_mpp_staged128_k64_f16_pipeline)
+                selected_pipeline = g_matmul_iq3_s_mpp_staged128_k64_f16_pipeline;
+            else if (!src_is_f16 && g_matmul_iq3_s_mpp_staged128_k64_pipeline)
+                selected_pipeline = g_matmul_iq3_s_mpp_staged128_k64_pipeline;
+        }
+        if (src_is_f16 && selected_pipeline != g_matmul_iq3_s_mpp_staged128_k64_f16_pipeline) return 0;
         const uint32_t columns = use_staged128 ?
             QW3_METAL_STAGED128_COLUMNS(selected_pipeline) : 64u;
         const uint32_t threads = use_staged128 ?
@@ -7291,6 +7439,7 @@ static int qw3_metal_encode_dense_batch_matmul_strided(
         qw3_metal_end_compute_encoder(cb, direct);
         return 1;
     }
+    if (src_is_f16) return 0;
     /* The mapped fallback has a compact-only ABI. */
     if (in_offset || out_offset || in_stride != n_in || out_stride != n_out)
         return 0;
@@ -7338,12 +7487,32 @@ static int qw3_metal_encode_dense_batch_matmul_strided(
     return 1;
 }
 
+static int qw3_metal_encode_dense_batch_matmul_strided(
+    QW3MetalSessionObj *obj, id<MTLCommandBuffer> cb,
+    uint64_t tensor_offset, uint32_t tensor_type, uint32_t n_tokens,
+    uint32_t n_in, uint32_t n_out, id<MTLBuffer> src, id<MTLBuffer> dst,
+    uint32_t in_offset, uint32_t in_stride,
+    uint32_t out_offset, uint32_t out_stride) {
+    return qw3_metal_encode_dense_batch_matmul_strided_ex(
+        obj, cb, tensor_offset, tensor_type, n_tokens, n_in, n_out, src, dst,
+        in_offset, in_stride, out_offset, out_stride, 0);
+}
+
+static int qw3_metal_encode_dense_batch_matmul_ex(
+    QW3MetalSessionObj *obj, id<MTLCommandBuffer> cb,
+    uint64_t tensor_offset, uint32_t tensor_type, uint32_t n_tokens,
+    uint32_t n_in, uint32_t n_out, id<MTLBuffer> src, id<MTLBuffer> dst,
+    int src_is_f16) {
+    return qw3_metal_encode_dense_batch_matmul_strided_ex(obj, cb, tensor_offset,
+        tensor_type, n_tokens, n_in, n_out, src, dst, 0, n_in, 0, n_out, src_is_f16);
+}
+
 static int qw3_metal_encode_dense_batch_matmul(
     QW3MetalSessionObj *obj, id<MTLCommandBuffer> cb,
     uint64_t tensor_offset, uint32_t tensor_type, uint32_t n_tokens,
     uint32_t n_in, uint32_t n_out, id<MTLBuffer> src, id<MTLBuffer> dst) {
-    return qw3_metal_encode_dense_batch_matmul_strided(obj, cb, tensor_offset,
-        tensor_type, n_tokens, n_in, n_out, src, dst, 0, n_in, 0, n_out);
+    return qw3_metal_encode_dense_batch_matmul_strided_ex(obj, cb, tensor_offset,
+        tensor_type, n_tokens, n_in, n_out, src, dst, 0, n_in, 0, n_out, 0);
 }
 
 /* Reuse the Metal 4 paired IQ3_S tile for a dense gate/up projection.
@@ -7447,11 +7616,14 @@ int qw3_metal_session_prepare_dense_ffn_batch(qw3_metal_session *s,
         !qw3_metal_dense_batch_prepare_map(obj, n_tokens)) return 0;
     if (!obj.denseBatchGate || obj.denseBatchGate.length < ff_bytes)
         obj.denseBatchGate = qw3_metal_new_private_buffer(ff_bytes);
+    const uint64_t ff_f16_bytes = ff_bytes / 2u;
+    if (!obj.denseBatchGateF16 || obj.denseBatchGateF16.length < ff_f16_bytes)
+        obj.denseBatchGateF16 = qw3_metal_new_private_buffer(ff_f16_bytes);
     if (!obj.denseBatchUp || obj.denseBatchUp.length < ff_bytes)
         obj.denseBatchUp = qw3_metal_new_private_buffer(ff_bytes);
     if (!obj.denseBatchDown || obj.denseBatchDown.length < x_bytes)
         obj.denseBatchDown = qw3_metal_new_private_buffer(x_bytes);
-    return obj.denseBatchGate && obj.denseBatchUp && obj.denseBatchDown;
+    return obj.denseBatchGate && obj.denseBatchGateF16 && obj.denseBatchUp && obj.denseBatchDown;
 }
 
 int qw3_metal_session_copy_scratch_to_dense_ffn_row(qw3_metal_session *s,
@@ -7502,11 +7674,12 @@ int qw3_metal_session_copy_dense_hidden_to_inner(qw3_metal_session *s,
  * must have been copied into denseBatchGate/Up during the attention pass.
  * When down is unsupported, the SwiGLU result remains in denseBatchGate for
  * the caller's tokenwise down projection. */
-int qw3_metal_session_batch_dense_ffn_mixed(qw3_metal_session *s,
+int qw3_metal_session_batch_dense_ffn_mixed_next_norm(qw3_metal_session *s,
     uint64_t gate_offset, uint32_t gate_type,
     uint64_t up_offset, uint32_t up_type,
     uint64_t down_offset, uint32_t down_type,
-    uint32_t n_tokens, uint32_t n_embd, uint32_t n_ff) {
+    uint32_t n_tokens, uint32_t n_embd, uint32_t n_ff,
+    uint64_t next_norm_offset, float eps, int next_write_f32) {
     const int gate_batch = qw3_metal_dense_quant_batch_available(
         gate_type, n_tokens);
     const int up_batch = qw3_metal_dense_quant_batch_available(
@@ -7528,11 +7701,18 @@ int qw3_metal_session_batch_dense_ffn_mixed(qw3_metal_session *s,
         g_moe_iq3_s_prefill_pair_mapped_mpp_pipeline != nil;
     const int paired_iq3_s = iq3_pair_eligible &&
         (enable_pair || !g_round_f16_inplace_pipeline);
+    const int gate_f16 = !paired_iq3_s && gate_batch && obj.prefillX1F16 &&
+        qw3_metal_dense_type_has_f16_staged128(gate_type, n_tokens);
+    const int up_f16 = !paired_iq3_s && up_batch && obj.prefillX1F16 &&
+        qw3_metal_dense_type_has_f16_staged128(up_type, n_tokens);
+    const int down_f16 = !paired_iq3_s && down_batch && obj.denseBatchGateF16 &&
+        g_silu_mul_to_f16_pipeline != nil &&
+        qw3_metal_dense_type_has_f16_staged128(down_type, n_tokens);
 
     int owned = 0;
     id<MTLCommandBuffer> cb = qw3_metal_command_buffer(&owned);
     if (!cb) return 0;
-    if (iq3_pair_eligible && !paired_iq3_s) {
+    if (iq3_pair_eligible && !paired_iq3_s && !(gate_f16 && up_f16)) {
         /* Preserve the pair kernel's F16 activation rounding. X1 is FFN-only
          * here and is overwritten by the next layer's normalization. */
         const uint32_t count = n_tokens * n_embd;
@@ -7549,12 +7729,12 @@ int qw3_metal_session_batch_dense_ffn_mixed(qw3_metal_session *s,
     if ((paired_iq3_s && !qw3_metal_encode_dense_iq3_s_gate_up(
             obj, cb, gate_offset, up_offset,
             n_tokens, n_embd, n_ff)) ||
-        (!paired_iq3_s && gate_batch && !qw3_metal_encode_dense_batch_matmul(
+        (!paired_iq3_s && gate_batch && !qw3_metal_encode_dense_batch_matmul_ex(
             obj, cb, gate_offset, gate_type, n_tokens, n_embd, n_ff,
-            obj.prefillX1, obj.denseBatchGate)) ||
-        (!paired_iq3_s && up_batch && !qw3_metal_encode_dense_batch_matmul(
+            gate_f16 ? obj.prefillX1F16 : obj.prefillX1, obj.denseBatchGate, gate_f16)) ||
+        (!paired_iq3_s && up_batch && !qw3_metal_encode_dense_batch_matmul_ex(
             obj, cb, up_offset, up_type, n_tokens, n_embd, n_ff,
-            obj.prefillX1, obj.denseBatchUp))) return 0;
+            up_f16 ? obj.prefillX1F16 : obj.prefillX1, obj.denseBatchUp, up_f16))) return 0;
 
     struct { uint32_t n; float scale; } unary = {
         n_tokens * n_ff, 1.0f
@@ -7563,12 +7743,21 @@ int qw3_metal_session_batch_dense_ffn_mixed(qw3_metal_session *s,
     NSUInteger threads = 0;
     if (!paired_iq3_s) {
         enc = qw3_metal_compute_encoder(cb);
-        [enc setComputePipelineState:g_silu_mul_pipeline];
-        [enc setBytes:&unary length:sizeof(unary) atIndex:0];
-        [enc setBuffer:obj.denseBatchGate offset:0 atIndex:1];
-        [enc setBuffer:obj.denseBatchUp offset:0 atIndex:2];
-        [enc setBuffer:obj.denseBatchGate offset:0 atIndex:3];
-        threads = g_silu_mul_pipeline.maxTotalThreadsPerThreadgroup;
+        if (down_f16) {
+            [enc setComputePipelineState:g_silu_mul_to_f16_pipeline];
+            [enc setBytes:&unary length:sizeof(unary) atIndex:0];
+            [enc setBuffer:obj.denseBatchGate offset:0 atIndex:1];
+            [enc setBuffer:obj.denseBatchUp offset:0 atIndex:2];
+            [enc setBuffer:obj.denseBatchGateF16 offset:0 atIndex:3];
+            threads = g_silu_mul_to_f16_pipeline.maxTotalThreadsPerThreadgroup;
+        } else {
+            [enc setComputePipelineState:g_silu_mul_pipeline];
+            [enc setBytes:&unary length:sizeof(unary) atIndex:0];
+            [enc setBuffer:obj.denseBatchGate offset:0 atIndex:1];
+            [enc setBuffer:obj.denseBatchUp offset:0 atIndex:2];
+            [enc setBuffer:obj.denseBatchGate offset:0 atIndex:3];
+            threads = g_silu_mul_pipeline.maxTotalThreadsPerThreadgroup;
+        }
         if (threads > 256) threads = 256;
         [enc dispatchThreads:MTLSizeMake(unary.n, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
@@ -7576,23 +7765,74 @@ int qw3_metal_session_batch_dense_ffn_mixed(qw3_metal_session *s,
     }
 
     if (down_batch) {
-        if (!qw3_metal_encode_dense_batch_matmul(
+        if (!qw3_metal_encode_dense_batch_matmul_ex(
                 obj, cb, down_offset, down_type, n_tokens, n_ff, n_embd,
-                obj.denseBatchGate, obj.denseBatchDown)) return 0;
-        unary.n = n_tokens * n_embd;
-        enc = qw3_metal_compute_encoder(cb);
-        [enc setComputePipelineState:g_scale_x1_add_x0_pipeline];
-        [enc setBytes:&unary length:sizeof(unary) atIndex:0];
-        [enc setBuffer:obj.prefillX0 offset:0 atIndex:1];
-        [enc setBuffer:obj.denseBatchDown offset:0 atIndex:2];
-        threads = g_scale_x1_add_x0_pipeline.maxTotalThreadsPerThreadgroup;
-        if (threads > 256) threads = 256;
-        [enc dispatchThreads:MTLSizeMake(unary.n, 1, 1)
-        threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
-        qw3_metal_end_compute_encoder(cb, enc);
+                down_f16 ? obj.denseBatchGateF16 : obj.denseBatchGate,
+                obj.denseBatchDown, down_f16)) return 0;
+        if (next_norm_offset) {
+            uint64_t norm_inner = 0;
+            id<MTLBuffer> wb = qw3_metal_model_view_for(
+                next_norm_offset, (uint64_t)n_embd * sizeof(float), &norm_inner);
+            if (!wb) return 0;
+            const int use_f16_out = qw3_metal_dense_f16_x1_enabled(n_tokens) && obj.prefillX1F16;
+            enc = qw3_metal_compute_encoder(cb);
+            if (use_f16_out) {
+                struct {
+                    uint32_t n; float eps; uint32_t n_tokens;
+                    uint32_t residual_offset; uint32_t residual_stride; uint32_t write_f32;
+                } rargs = { n_embd, eps, n_tokens, 0u, n_embd, (uint32_t)(next_write_f32 ? 1u : 0u) };
+                [enc setComputePipelineState:g_residual_rmsnorm_batch_update_x0_f16_pipeline];
+                [enc setBytes:&rargs length:sizeof(rargs) atIndex:0];
+                [enc setBuffer:obj.prefillX0 offset:0 atIndex:1];
+                [enc setBuffer:obj.denseBatchDown offset:0 atIndex:2];
+                [enc setBuffer:wb offset:(NSUInteger)norm_inner atIndex:3];
+                [enc setBuffer:obj.prefillX1 offset:0 atIndex:4];
+                [enc setBuffer:obj.prefillX1F16 offset:0 atIndex:5];
+                threads = g_residual_rmsnorm_batch_update_x0_f16_pipeline.maxTotalThreadsPerThreadgroup;
+            } else {
+                struct {
+                    uint32_t n; float eps; uint32_t n_tokens;
+                    uint32_t residual_offset; uint32_t residual_stride;
+                } rargs = { n_embd, eps, n_tokens, 0u, n_embd };
+                [enc setComputePipelineState:g_residual_rmsnorm_batch_update_x0_pipeline];
+                [enc setBytes:&rargs length:sizeof(rargs) atIndex:0];
+                [enc setBuffer:obj.prefillX0 offset:0 atIndex:1];
+                [enc setBuffer:obj.denseBatchDown offset:0 atIndex:2];
+                [enc setBuffer:wb offset:(NSUInteger)norm_inner atIndex:3];
+                [enc setBuffer:obj.prefillX1 offset:0 atIndex:4];
+                threads = g_residual_rmsnorm_batch_update_x0_pipeline.maxTotalThreadsPerThreadgroup;
+            }
+            [enc setThreadgroupMemoryLength:32 * sizeof(float) atIndex:0];
+            if (threads > 256) threads = 256;
+            [enc dispatchThreadgroups:MTLSizeMake(n_tokens, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+            qw3_metal_end_compute_encoder(cb, enc);
+        } else {
+            unary.n = n_tokens * n_embd;
+            enc = qw3_metal_compute_encoder(cb);
+            [enc setComputePipelineState:g_scale_x1_add_x0_pipeline];
+            [enc setBytes:&unary length:sizeof(unary) atIndex:0];
+            [enc setBuffer:obj.prefillX0 offset:0 atIndex:1];
+            [enc setBuffer:obj.denseBatchDown offset:0 atIndex:2];
+            threads = g_scale_x1_add_x0_pipeline.maxTotalThreadsPerThreadgroup;
+            if (threads > 256) threads = 256;
+            [enc dispatchThreads:MTLSizeMake(unary.n, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+            qw3_metal_end_compute_encoder(cb, enc);
+        }
     }
     return qw3_metal_finish_command_buffer(cb, owned,
                                              "dense mixed batch FFN");
+}
+
+int qw3_metal_session_batch_dense_ffn_mixed(qw3_metal_session *s,
+    uint64_t gate_offset, uint32_t gate_type,
+    uint64_t up_offset, uint32_t up_type,
+    uint64_t down_offset, uint32_t down_type,
+    uint32_t n_tokens, uint32_t n_embd, uint32_t n_ff) {
+    return qw3_metal_session_batch_dense_ffn_mixed_next_norm(
+        s, gate_offset, gate_type, up_offset, up_type, down_offset, down_type,
+        n_tokens, n_embd, n_ff, 0, 0.0f, 1);
 }
 
 int qw3_metal_session_batch_dense_ffn(qw3_metal_session *s,
@@ -7655,19 +7895,25 @@ int qw3_metal_session_batch_dense_deltanet_projections_layout(
         if ((qkv_batch && !obj.denseBatchQkv) ||
             (z_batch && !obj.denseBatchZ)) return 0;
     }
+    const int qkv_f16 = qkv_batch && obj.prefillX1F16 &&
+        qw3_metal_dense_type_has_f16_staged128(qkv_type, n_tokens);
+    const int z_f16 = z_batch && obj.prefillX1F16 &&
+        qw3_metal_dense_type_has_f16_staged128(z_type, n_tokens);
     int owned = 0;
     id<MTLCommandBuffer> cb = qw3_metal_command_buffer(&owned);
     if (!cb ||
-        (qkv_batch && !qw3_metal_encode_dense_batch_matmul_strided(
+        (qkv_batch && !qw3_metal_encode_dense_batch_matmul_strided_ex(
             obj, cb, qkv_offset, qkv_type, n_tokens, n_embd, n_qkv,
-            obj.prefillX1, scratch_stride ? obj.prefillScratch : obj.denseBatchQkv,
+            qkv_f16 ? obj.prefillX1F16 : obj.prefillX1,
+            scratch_stride ? obj.prefillScratch : obj.denseBatchQkv,
             0, n_embd, scratch_stride ? scratch_qkv_offset : 0,
-            scratch_stride ? scratch_stride : n_qkv)) ||
-        (z_batch && !qw3_metal_encode_dense_batch_matmul_strided(
+            scratch_stride ? scratch_stride : n_qkv, qkv_f16)) ||
+        (z_batch && !qw3_metal_encode_dense_batch_matmul_strided_ex(
             obj, cb, z_offset, z_type, n_tokens, n_embd, n_z,
-            obj.prefillX1, scratch_stride ? obj.prefillScratch : obj.denseBatchZ,
+            z_f16 ? obj.prefillX1F16 : obj.prefillX1,
+            scratch_stride ? obj.prefillScratch : obj.denseBatchZ,
             0, n_embd, scratch_stride ? scratch_z_offset : 0,
-            scratch_stride ? scratch_stride : n_z))) return 0;
+            scratch_stride ? scratch_stride : n_z, z_f16))) return 0;
     return qw3_metal_finish_command_buffer(cb, owned,
                                              "dense DeltaNet batch projections");
 }
@@ -7741,24 +7987,33 @@ int qw3_metal_session_batch_dense_gqa_projections_layout(
             ((batch_mask & 2u) && !obj.denseBatchGqaK) ||
             ((batch_mask & 4u) && !obj.denseBatchGqaV)) return 0;
     }
+    const int q_f16 = (batch_mask & 1u) && obj.prefillX1F16 &&
+        qw3_metal_dense_type_has_f16_staged128(q_type, n_tokens);
+    const int k_f16 = (batch_mask & 2u) && obj.prefillX1F16 &&
+        qw3_metal_dense_type_has_f16_staged128(k_type, n_tokens);
+    const int v_f16 = (batch_mask & 4u) && obj.prefillX1F16 &&
+        qw3_metal_dense_type_has_f16_staged128(v_type, n_tokens);
     int owned = 0;
     id<MTLCommandBuffer> cb = qw3_metal_command_buffer(&owned);
     if (!cb ||
-        ((batch_mask & 1u) && !qw3_metal_encode_dense_batch_matmul_strided(
+        ((batch_mask & 1u) && !qw3_metal_encode_dense_batch_matmul_strided_ex(
             obj, cb, q_offset, q_type, n_tokens, n_embd, qg_n,
-            obj.prefillX1, scratch_stride ? obj.prefillScratch : obj.denseBatchGqaQ,
+            q_f16 ? obj.prefillX1F16 : obj.prefillX1,
+            scratch_stride ? obj.prefillScratch : obj.denseBatchGqaQ,
             0, n_embd, scratch_stride ? scratch_q_offset : 0,
-            scratch_stride ? scratch_stride : qg_n)) ||
-        ((batch_mask & 2u) && !qw3_metal_encode_dense_batch_matmul_strided(
+            scratch_stride ? scratch_stride : qg_n, q_f16)) ||
+        ((batch_mask & 2u) && !qw3_metal_encode_dense_batch_matmul_strided_ex(
             obj, cb, k_offset, k_type, n_tokens, n_embd, kv_n,
-            obj.prefillX1, scratch_stride ? obj.prefillScratch : obj.denseBatchGqaK,
+            k_f16 ? obj.prefillX1F16 : obj.prefillX1,
+            scratch_stride ? obj.prefillScratch : obj.denseBatchGqaK,
             0, n_embd, scratch_stride ? scratch_k_offset : 0,
-            scratch_stride ? scratch_stride : kv_n)) ||
-        ((batch_mask & 4u) && !qw3_metal_encode_dense_batch_matmul_strided(
+            scratch_stride ? scratch_stride : kv_n, k_f16)) ||
+        ((batch_mask & 4u) && !qw3_metal_encode_dense_batch_matmul_strided_ex(
             obj, cb, v_offset, v_type, n_tokens, n_embd, kv_n,
-            obj.prefillX1, scratch_stride ? obj.prefillScratch : obj.denseBatchGqaV,
+            v_f16 ? obj.prefillX1F16 : obj.prefillX1,
+            scratch_stride ? obj.prefillScratch : obj.denseBatchGqaV,
             0, n_embd, scratch_stride ? scratch_v_offset : 0,
-            scratch_stride ? scratch_stride : kv_n))) return 0;
+            scratch_stride ? scratch_stride : kv_n, v_f16))) return 0;
     return qw3_metal_finish_command_buffer(cb, owned,
                                             "dense GQA batch projections");
 }
@@ -7991,6 +8246,70 @@ int qw3_metal_session_batch_dense_gqa_output_add_layout(
                                             "dense GQA batch output");
 }
 
+int qw3_metal_session_batch_dense_gqa_output_residual_rmsnorm_layout(
+    qw3_metal_session *s, uint64_t weight_offset, uint32_t weight_type,
+    uint32_t n_tokens, uint32_t n_in, uint32_t n_embd,
+    uint32_t input_offset, uint32_t input_stride,
+    uint64_t norm_weight_offset, float eps, int write_f32) {
+    if (!s || !s->obj || !n_tokens || !n_in || !n_embd ||
+        !qw3_metal_dense_quant_batch_available(weight_type, n_tokens)) return 0;
+    QW3MetalSessionObj *obj = (__bridge QW3MetalSessionObj *)s->obj;
+    const uint64_t in_bytes = (uint64_t)n_tokens * n_in * sizeof(float);
+    const uint64_t out_bytes = (uint64_t)n_tokens * n_embd * sizeof(float);
+    if ((!input_stride && (!obj.prefillX1 || obj.prefillX1.length < in_bytes)) ||
+        !obj.prefillX0 || obj.prefillX0.length < out_bytes) return 0;
+    if (!obj.denseBatchDown || obj.denseBatchDown.length < out_bytes)
+        obj.denseBatchDown = qw3_metal_new_private_buffer(out_bytes);
+    if (!obj.denseBatchDown) return 0;
+    uint64_t norm_inner = 0;
+    id<MTLBuffer> wb = qw3_metal_model_view_for(
+        norm_weight_offset, (uint64_t)n_embd * sizeof(float), &norm_inner);
+    if (!wb) return 0;
+    int owned = 0;
+    id<MTLCommandBuffer> cb = qw3_metal_command_buffer(&owned);
+    if (!cb || !qw3_metal_encode_dense_batch_matmul_strided(
+            obj, cb, weight_offset, weight_type, n_tokens, n_in, n_embd,
+            input_stride ? obj.prefillScratch : obj.prefillX1, obj.denseBatchDown,
+            input_stride ? input_offset : 0, input_stride ? input_stride : n_in,
+            0, n_embd)) return 0;
+    const int use_f16_out = qw3_metal_dense_f16_x1_enabled(n_tokens) && obj.prefillX1F16;
+    id<MTLComputeCommandEncoder> enc = qw3_metal_compute_encoder(cb);
+    NSUInteger threads = 0;
+    if (use_f16_out) {
+        struct {
+            uint32_t n; float eps; uint32_t n_tokens;
+            uint32_t residual_offset; uint32_t residual_stride; uint32_t write_f32;
+        } rargs = { n_embd, eps, n_tokens, 0u, n_embd, (uint32_t)(write_f32 ? 1u : 0u) };
+        [enc setComputePipelineState:g_residual_rmsnorm_batch_update_x0_f16_pipeline];
+        [enc setBytes:&rargs length:sizeof(rargs) atIndex:0];
+        [enc setBuffer:obj.prefillX0 offset:0 atIndex:1];
+        [enc setBuffer:obj.denseBatchDown offset:0 atIndex:2];
+        [enc setBuffer:wb offset:(NSUInteger)norm_inner atIndex:3];
+        [enc setBuffer:obj.prefillX1 offset:0 atIndex:4];
+        [enc setBuffer:obj.prefillX1F16 offset:0 atIndex:5];
+        threads = g_residual_rmsnorm_batch_update_x0_f16_pipeline.maxTotalThreadsPerThreadgroup;
+    } else {
+        struct {
+            uint32_t n; float eps; uint32_t n_tokens;
+            uint32_t residual_offset; uint32_t residual_stride;
+        } rargs = { n_embd, eps, n_tokens, 0u, n_embd };
+        [enc setComputePipelineState:g_residual_rmsnorm_batch_update_x0_pipeline];
+        [enc setBytes:&rargs length:sizeof(rargs) atIndex:0];
+        [enc setBuffer:obj.prefillX0 offset:0 atIndex:1];
+        [enc setBuffer:obj.denseBatchDown offset:0 atIndex:2];
+        [enc setBuffer:wb offset:(NSUInteger)norm_inner atIndex:3];
+        [enc setBuffer:obj.prefillX1 offset:0 atIndex:4];
+        threads = g_residual_rmsnorm_batch_update_x0_pipeline.maxTotalThreadsPerThreadgroup;
+    }
+    [enc setThreadgroupMemoryLength:32 * sizeof(float) atIndex:0];
+    if (threads > 256) threads = 256;
+    [enc dispatchThreadgroups:MTLSizeMake(n_tokens, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+    qw3_metal_end_compute_encoder(cb, enc);
+    return qw3_metal_finish_command_buffer(cb, owned,
+                                            "dense batch output residual rmsnorm");
+}
+
 int qw3_metal_session_batch_dense_gqa_output_add(
     qw3_metal_session *s, uint64_t weight_offset, uint32_t weight_type,
     uint32_t n_tokens, uint32_t n_in, uint32_t n_embd) {
@@ -8115,6 +8434,61 @@ int qw3_metal_session_batch_rmsnorm_weight_f32_x0_to_x1(
     return 1;
 }
 
+int qw3_metal_session_batch_rmsnorm_weight_f32_x0_to_x1_ex(
+    qw3_metal_session *s, uint64_t weight_offset, uint32_t n_tokens,
+    uint32_t n, float eps, int write_f32) {
+    if (!qw3_metal_dense_f16_x1_enabled(n_tokens)) {
+        return qw3_metal_session_batch_rmsnorm_weight_f32_x0_to_x1(
+            s, weight_offset, n_tokens, n, eps);
+    }
+    if (!s || !s->obj || n_tokens == 0 || n == 0) return 0;
+    if (!g_initialized && !qw3_metal_init()) return 0;
+    if (!qw3_metal_compile_kernels()) return 0;
+
+    QW3MetalSessionObj *obj = (__bridge QW3MetalSessionObj *)s->obj;
+    const uint64_t x_bytes = (uint64_t)n_tokens * n * sizeof(float);
+    if (!qw3_metal_session_ensure_prefill_buffers(obj, n_tokens,
+                                                  x_bytes, x_bytes) ||
+        !obj.prefillX1F16) {
+        return 0;
+    }
+    uint64_t inner = 0;
+    id<MTLBuffer> wb = qw3_metal_model_view_for(weight_offset,
+                                                (uint64_t)n * sizeof(float),
+                                                &inner);
+    if (!wb) return 0;
+    struct {
+        uint32_t n;
+        float eps;
+        uint32_t n_rows;
+        uint32_t write_f32;
+    } args = { n, eps, n_tokens, (uint32_t)(write_f32 ? 1u : 0u) };
+
+    int owned = 0;
+    id<MTLCommandBuffer> cb = qw3_metal_command_buffer(&owned);
+    id<MTLComputeCommandEncoder> enc = qw3_metal_compute_encoder(cb);
+    [enc setComputePipelineState:g_rmsnorm_weight_f32_rows_to_f16_pipeline];
+    [enc setBytes:&args length:sizeof(args) atIndex:0];
+    [enc setBuffer:obj.prefillX0 offset:0 atIndex:1];
+    [enc setBuffer:wb offset:(NSUInteger)inner atIndex:2];
+    [enc setBuffer:obj.prefillX1 offset:0 atIndex:3];
+    [enc setBuffer:obj.prefillX1F16 offset:0 atIndex:4];
+    [enc setThreadgroupMemoryLength:32 * sizeof(float) atIndex:0];
+    NSUInteger threads =
+        g_rmsnorm_weight_f32_rows_to_f16_pipeline.maxTotalThreadsPerThreadgroup;
+    if (threads > 256) threads = 256;
+    [enc dispatchThreadgroups:MTLSizeMake(n_tokens, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+    qw3_metal_end_compute_encoder(cb, enc);
+    if (!qw3_metal_finish_command_buffer(cb, owned, "operation")) return 0;
+    if (cb.status == MTLCommandBufferStatusError) {
+        fprintf(stderr, "qw3: Metal batch rmsnorm x0->x1_f16 command failed: %s\n",
+                [[cb.error localizedDescription] UTF8String]);
+        return 0;
+    }
+    return 1;
+}
+
 static int qw3_metal_use_q8_mm(uint32_t n_tokens, uint32_t n_in,
                                uint32_t n_out) {
     if (getenv("QW3_METAL_Q8_MM_DISABLE")) return 0;
@@ -8124,7 +8498,7 @@ static int qw3_metal_use_q8_mm(uint32_t n_tokens, uint32_t n_in,
     return 1;
 }
 
-static id<MTLComputePipelineState> qw3_metal_q8_nax_pipeline(uint32_t tile_n) {
+static id<MTLComputePipelineState> qw3_metal_q8_nax_pipeline_ex(uint32_t tile_n, int src_is_f16) {
     if (!g_metal4_tensor_api_enabled ||
         getenv("QW3_METAL_Q8_NAX_DISABLE") != NULL) {
         return nil;
@@ -8133,14 +8507,14 @@ static id<MTLComputePipelineState> qw3_metal_q8_nax_pipeline(uint32_t tile_n) {
     __strong id<MTLComputePipelineState> *slot = NULL;
     const char *fn_name = NULL;
     if (tile_n == 128u) {
-        slot = &g_matmul_q8_0_nax_n128_pipeline;
-        fn_name = "qw3_matmul_q8_0_nax_direct_rhs_n128";
+        slot = src_is_f16 ? &g_matmul_q8_0_nax_n128_f16_pipeline : &g_matmul_q8_0_nax_n128_pipeline;
+        fn_name = src_is_f16 ? "qw3_matmul_q8_0_nax_direct_rhs_n128_f16" : "qw3_matmul_q8_0_nax_direct_rhs_n128";
     } else if (tile_n == 64u) {
-        slot = &g_matmul_q8_0_nax_n64_pipeline;
-        fn_name = "qw3_matmul_q8_0_nax_direct_rhs_n64";
+        slot = src_is_f16 ? &g_matmul_q8_0_nax_n64_f16_pipeline : &g_matmul_q8_0_nax_n64_pipeline;
+        fn_name = src_is_f16 ? "qw3_matmul_q8_0_nax_direct_rhs_n64_f16" : "qw3_matmul_q8_0_nax_direct_rhs_n64";
     } else {
-        slot = &g_matmul_q8_0_nax_pipeline;
-        fn_name = "qw3_matmul_q8_0_nax_direct_rhs";
+        slot = src_is_f16 ? &g_matmul_q8_0_nax_f16_pipeline : &g_matmul_q8_0_nax_pipeline;
+        fn_name = src_is_f16 ? "qw3_matmul_q8_0_nax_direct_rhs_f16" : "qw3_matmul_q8_0_nax_direct_rhs";
     }
     if (*slot) return *slot;
     if (!g_library || !fn_name) return nil;
@@ -8169,14 +8543,18 @@ static id<MTLComputePipelineState> qw3_metal_q8_nax_pipeline(uint32_t tile_n) {
     return *slot;
 }
 
-static int qw3_metal_encode_batch_matmul_q8_0(
+static id<MTLComputePipelineState> qw3_metal_q8_nax_pipeline(uint32_t tile_n) {
+    return qw3_metal_q8_nax_pipeline_ex(tile_n, 0);
+}
+
+static int qw3_metal_encode_batch_matmul_q8_0_ex(
     id<MTLBuffer> wbuf, NSUInteger woff, id<MTLBuffer> xbuf,
     NSUInteger xoff, id<MTLBuffer> outbuf, NSUInteger outoff,
     uint32_t n_tokens, uint32_t n_in, uint32_t n_out, uint32_t in_stride,
-    uint32_t out_stride, uint32_t row_bytes) {
+    uint32_t out_stride, uint32_t row_bytes, int src_is_f16) {
     if (getenv("QW3_METAL_Q8_NAX_DISABLE") == NULL &&
         n_tokens >= 32u && (n_tokens % 32u) == 0u &&
-        (n_in % 64u) == 0u && (n_out % 64u) == 0u) {
+        (n_in % 64u) == 0u && ((n_out % 64u) == 0u || n_out < 64u)) {
         uint32_t tile_n = 32u;
         if ((n_tokens % 128u) == 0u) {
             tile_n = 128u;
@@ -8192,7 +8570,7 @@ static int qw3_metal_encode_batch_matmul_q8_0(
             }
         }
         id<MTLComputePipelineState> pipeline =
-            qw3_metal_q8_nax_pipeline(tile_n);
+            qw3_metal_q8_nax_pipeline_ex(tile_n, src_is_f16);
         if (pipeline) {
             struct {
                 uint32_t n_in;
@@ -8215,7 +8593,7 @@ static int qw3_metal_encode_batch_matmul_q8_0(
             [enc setThreadgroupMemoryLength:64u * 64u * sizeof(uint16_t)
                                     atIndex:0];
             [enc dispatchThreadgroups:MTLSizeMake(n_tokens / tile_n,
-                                                  n_out / 64u, 1)
+                                                  (n_out + 63u) / 64u, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             qw3_metal_end_compute_encoder(cb, enc);
             if (!qw3_metal_finish_command_buffer(cb, owned, "operation")) return 0;
@@ -8227,6 +8605,7 @@ static int qw3_metal_encode_batch_matmul_q8_0(
             return 1;
         }
     }
+    if (src_is_f16) return 0;
 
     if (qw3_metal_use_q8_mm(n_tokens, n_in, n_out)) {
         struct {
@@ -8327,9 +8706,9 @@ int qw3_metal_session_batch_matmul_q8_0_x0_to_x1(qw3_metal_session *s,
         return 0;
     }
 
-    return qw3_metal_encode_batch_matmul_q8_0(
+    return qw3_metal_encode_batch_matmul_q8_0_ex(
         wb, (NSUInteger)inner, obj.prefillX0, 0, obj.prefillX1, 0,
-        n_tokens, n_in, n_out, n_in, n_out, (uint32_t)row_bytes);
+        n_tokens, n_in, n_out, n_in, n_out, (uint32_t)row_bytes, 0);
 }
 
 int qw3_metal_session_batch_matmul_q8_0_x1_to_scratch(
@@ -8363,10 +8742,21 @@ int qw3_metal_session_batch_matmul_q8_0_x1_to_scratch(
         return 0;
     }
 
-    return qw3_metal_encode_batch_matmul_q8_0(
+    const int use_f16 = obj.densePrefill && obj.prefillX1F16 &&
+        qw3_metal_dense_f16_x1_enabled(n_tokens) &&
+        getenv("QW3_METAL_Q8_NAX_DISABLE") == NULL &&
+        n_tokens >= 32u && (n_tokens % 32u) == 0u &&
+        (n_in % 64u) == 0u && ((n_out % 64u) == 0u || n_out < 64u);
+    if (use_f16 && qw3_metal_encode_batch_matmul_q8_0_ex(
+            wb, (NSUInteger)inner, obj.prefillX1F16, 0, obj.prefillScratch,
+            (NSUInteger)out_offset * sizeof(float), n_tokens, n_in, n_out,
+            n_in, out_stride, (uint32_t)row_bytes, 1)) {
+        return 1;
+    }
+    return qw3_metal_encode_batch_matmul_q8_0_ex(
         wb, (NSUInteger)inner, obj.prefillX1, 0, obj.prefillScratch,
         (NSUInteger)out_offset * sizeof(float), n_tokens, n_in, n_out,
-        n_in, out_stride, (uint32_t)row_bytes);
+        n_in, out_stride, (uint32_t)row_bytes, 0);
 }
 
 int qw3_metal_session_batch_matmul_q8_0_scratch_to_scratch(
@@ -8399,11 +8789,11 @@ int qw3_metal_session_batch_matmul_q8_0_scratch_to_scratch(
         return 0;
     }
 
-    return qw3_metal_encode_batch_matmul_q8_0(
+    return qw3_metal_encode_batch_matmul_q8_0_ex(
         wb, (NSUInteger)inner, obj.prefillScratch,
         (NSUInteger)in_offset * sizeof(float), obj.prefillScratch,
         (NSUInteger)out_offset * sizeof(float), n_tokens, n_in, n_out,
-        stride, stride, (uint32_t)row_bytes);
+        stride, stride, (uint32_t)row_bytes, 0);
 }
 
 int qw3_metal_session_batch_matmul_f32_x0_to_x1(qw3_metal_session *s,
@@ -14537,7 +14927,7 @@ static int qw3_metal_session_try_batch_gqa_flash_attn_from_scratch(
         qw3_metal_end_compute_encoder(cb, enc);
     }
 
-    if (!gpu_causal_mask) {
+    if (flash_mask_status == 1) {
         qw3_metal_flash_attn_blk_args blk_args = {
             .ne01 = (int32_t)n_tokens,
             .ne30 = (int32_t)n_keys,
@@ -15835,6 +16225,24 @@ void qw3_metal_cleanup(void) {
     g_matmul_iq3_s_mpp_staged128_pipeline = nil;
     g_matmul_iq3_s_mpp_staged128_k64_pipeline = nil;
     g_matmul_iq4_xs_mpp_staged128_pipeline = nil;
+    g_rmsnorm_weight_f32_rows_to_f16_pipeline = nil;
+    g_residual_rmsnorm_batch_update_x0_f16_pipeline = nil;
+    g_silu_mul_to_f16_pipeline = nil;
+    g_matmul_q8_0_nax_f16_pipeline = nil;
+    g_matmul_q8_0_nax_n64_f16_pipeline = nil;
+    g_matmul_q8_0_nax_n128_f16_pipeline = nil;
+    g_matmul_q2_k_mpp_staged128_f16_pipeline = nil;
+    g_matmul_q3_k_mpp_staged128_f16_pipeline = nil;
+    g_matmul_q4_q5_k_mpp_staged128_f16_pipeline = nil;
+    g_matmul_q6_k_mpp_staged128_f16_pipeline = nil;
+    g_matmul_iq1_mpp_staged128_f16_pipeline = nil;
+    g_matmul_iq2_xxs_mpp_staged128_f16_pipeline = nil;
+    g_matmul_iq2_xs_mpp_staged128_f16_pipeline = nil;
+    g_matmul_iq2_s_mpp_staged128_f16_pipeline = nil;
+    g_matmul_iq3_xxs_mpp_staged128_f16_pipeline = nil;
+    g_matmul_iq3_s_mpp_staged128_k64_f16_pipeline = nil;
+    g_matmul_iq4_xs_mpp_staged128_f16_pipeline = nil;
+    g_iq3xxs_expanded_kgrid_buffer = nil;
     g_moe_iq3_s_pair_batch_pipeline = nil;
     g_moe_down_iq4_xs_batch_pipeline = nil;
     g_moe_down_iq4_xs_pair_pipeline = nil;

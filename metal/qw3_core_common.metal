@@ -14,13 +14,7 @@ constant float qw3_iq4nl_table[16] = {
       53.0f,   69.0f,  89.0f, 113.0f
 };
 inline float qw3_f16_to_f32(ushort h) {
-    uint s = uint(h >> 15u);
-    uint e = (uint(h) >> 10u) & 31u;
-    uint f = uint(h) & 1023u;
-    float sign = s ? -1.0f : 1.0f;
-    if (e == 0u) return f == 0u ? sign * 0.0f : sign * float(f) * exp2(-24.0f);
-    if (e == 31u) return f == 0u ? sign * INFINITY : NAN;
-    return sign * (1.0f + float(f) / 1024.0f) * exp2(float(e) - 15.0f);
+    return float(as_type<half>(h));
 }
 struct qw3_rmsnorm_args { uint n; float eps; };
 kernel void qw3_rmsnorm_plain(constant qw3_rmsnorm_args &args,
@@ -104,6 +98,42 @@ kernel void qw3_rmsnorm_weight_f32_rows_to_out(constant qw3_rmsnorm_rows_args &a
     ss = simd_sum(ss);
     float scale = rsqrt(ss / float(args.n) + args.eps);
     for (uint i = tid; i < args.n; i += nt) yr[i] = xr[i] * scale * w[i];
+}
+struct qw3_rmsnorm_rows_f16_args { uint n; float eps; uint n_rows; uint write_f32; };
+kernel void qw3_rmsnorm_weight_f32_rows_to_f16(constant qw3_rmsnorm_rows_f16_args &args,
+                                               device const float *x,
+                                               device const float *w,
+                                               device float *out_f32,
+                                               device half *out_f16,
+                                               threadgroup float *sh,
+                                               uint row [[threadgroup_position_in_grid]],
+                                               ushort tid [[thread_index_in_threadgroup]],
+                                               ushort simd_idx [[simdgroup_index_in_threadgroup]],
+                                               ushort lane [[thread_index_in_simdgroup]],
+                                               ushort nt [[threads_per_threadgroup]]) {
+    if (row >= args.n_rows) return;
+    device const float *xr = x + uint64_t(row) * args.n;
+    device float *yr = out_f32 + uint64_t(row) * args.n;
+    device half *yf16 = out_f16 + uint64_t(row) * args.n;
+    float ss = 0.0f;
+    for (uint i = tid; i < args.n; i += nt) ss += xr[i] * xr[i];
+    ss = simd_sum(ss);
+    if (lane == 0) sh[simd_idx] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    ss = lane < 32 ? sh[lane] : 0.0f;
+    ss = simd_sum(ss);
+    float scale = rsqrt(ss / float(args.n) + args.eps);
+    if (args.write_f32) {
+        for (uint i = tid; i < args.n; i += nt) {
+            float v = xr[i] * scale * w[i];
+            yr[i] = v;
+            yf16[i] = half(v);
+        }
+    } else {
+        for (uint i = tid; i < args.n; i += nt) {
+            yf16[i] = half(xr[i] * scale * w[i]);
+        }
+    }
 }
 struct qw3_embed_q8_0_args { uint n_embd; uint row_bytes; };
 kernel void qw3_embed_q8_0(constant qw3_embed_q8_0_args &args,

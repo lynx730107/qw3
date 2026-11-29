@@ -696,6 +696,48 @@ kernel void qw3_residual_rmsnorm_batch_update_x0(constant qw3_residual_batch_arg
     float scale = rsqrt(ss / float(args.n) + args.eps);
     for (uint i = tid; i < args.n; i += nt) { float v = xr[i] + rr[i]; xr[i] = v; yr[i] = v * scale * w[i]; }
 }
+struct qw3_residual_batch_f16_args { uint n; float eps; uint n_tokens; uint residual_offset; uint residual_stride; uint write_f32; };
+kernel void qw3_residual_rmsnorm_batch_update_x0_f16(constant qw3_residual_batch_f16_args &args,
+                                                     device float *x0,
+                                                     device const float *residual,
+                                                     device const float *w,
+                                                     device float *y_f32,
+                                                     device half *y_f16,
+                                                     threadgroup float *sh,
+                                                     uint row [[threadgroup_position_in_grid]],
+                                                     ushort tid [[thread_index_in_threadgroup]],
+                                                     ushort simd_idx [[simdgroup_index_in_threadgroup]],
+                                                     ushort lane [[thread_index_in_simdgroup]],
+                                                     ushort nt [[threads_per_threadgroup]]) {
+    if (row >= args.n_tokens) return;
+    device float *xr = x0 + uint64_t(row) * args.n;
+    device const float *rr = residual + uint64_t(row) * args.residual_stride + args.residual_offset;
+    device float *yr = y_f32 + uint64_t(row) * args.n;
+    device half *yf16 = y_f16 + uint64_t(row) * args.n;
+    float ss = 0.0f;
+    for (uint i = tid; i < args.n; i += nt) { float v = xr[i] + rr[i]; ss += v * v; }
+    ss = simd_sum(ss);
+    if (lane == 0) sh[simd_idx] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    ss = lane < 32 ? sh[lane] : 0.0f;
+    ss = simd_sum(ss);
+    float scale = rsqrt(ss / float(args.n) + args.eps);
+    if (args.write_f32) {
+        for (uint i = tid; i < args.n; i += nt) {
+            float v = xr[i] + rr[i];
+            xr[i] = v;
+            float yn = v * scale * w[i];
+            yr[i] = yn;
+            yf16[i] = half(yn);
+        }
+    } else {
+        for (uint i = tid; i < args.n; i += nt) {
+            float v = xr[i] + rr[i];
+            xr[i] = v;
+            yf16[i] = half(v * scale * w[i]);
+        }
+    }
+}
 struct qw3_unary_args { uint n; float scale; };
 kernel void qw3_round_f16_inplace(constant uint &n,
                                  device float *x,
@@ -710,6 +752,15 @@ kernel void qw3_silu_mul(constant qw3_unary_args &args,
     if (gid >= args.n) return;
     float x = a[gid];
     out[gid] = (x / (1.0f + exp(-x))) * b[gid];
+}
+kernel void qw3_silu_mul_to_f16(constant qw3_unary_args &args,
+                                device const float *a,
+                                device const float *b,
+                                device half *out_f16,
+                                uint gid [[thread_position_in_grid]]) {
+    if (gid >= args.n) return;
+    float x = a[gid];
+    out_f16[gid] = half((x / (1.0f + exp(-x))) * b[gid]);
 }
 kernel void qw3_scale(constant qw3_unary_args &args,
                        device const float *x,

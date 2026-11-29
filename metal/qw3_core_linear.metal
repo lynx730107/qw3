@@ -168,7 +168,7 @@ kernel void qw3_matmul_q8_0_mm(constant qw3_matmul_q8_0_mm_args &args,
     }
 }
 #ifdef QW3_METAL_HAS_TENSOR
-template<short NR1>
+template<short NR1, typename SrcT = float>
 kernel void qw3_matmul_q8_0_nax_direct_rhs(constant qw3_matmul_q8_0_mm_args &args,
                                            device const char *weights,
                                            device const char *xin,
@@ -185,8 +185,9 @@ kernel void qw3_matmul_q8_0_nax_direct_rhs(constant qw3_matmul_q8_0_mm_args &arg
     const int r0 = int(group.y) * NR0;
     const int r1 = int(group.x) * NR1;
     threadgroup half *sa = (threadgroup half *)shmem;
-    auto tA = tensor(sa, dextents<int32_t, 2>(STAGE_K, NR0));
-    device float *ptrB = (device float *)xin;
+    auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
+        sa, dextents<int32_t, 2>(STAGE_K, NR0));
+    device SrcT *ptrB = (device SrcT *)xin;
     auto tB = tensor(ptrB, dextents<int32_t, 2>(K, N),
                     array<int, 2>({1, int(args.in_stride)}));
     matmul2d<matmul2d_descriptor(NR1, NR0, NK, false, true, true,
@@ -235,10 +236,14 @@ kernel void qw3_matmul_q8_0_nax_direct_rhs(constant qw3_matmul_q8_0_mm_args &arg
     auto mD = tD.slice(r0, r1);
     cT.store(mD);
 }
-typedef decltype(qw3_matmul_q8_0_nax_direct_rhs<32>) qw3_matmul_q8_0_nax_direct_rhs_t;
-template [[host_name("qw3_matmul_q8_0_nax_direct_rhs")]] kernel qw3_matmul_q8_0_nax_direct_rhs_t qw3_matmul_q8_0_nax_direct_rhs<32>;
-template [[host_name("qw3_matmul_q8_0_nax_direct_rhs_n64")]] kernel qw3_matmul_q8_0_nax_direct_rhs_t qw3_matmul_q8_0_nax_direct_rhs<64>;
-template [[host_name("qw3_matmul_q8_0_nax_direct_rhs_n128")]] kernel qw3_matmul_q8_0_nax_direct_rhs_t qw3_matmul_q8_0_nax_direct_rhs<128>;
+typedef decltype(qw3_matmul_q8_0_nax_direct_rhs<32, float>) qw3_matmul_q8_0_nax_direct_rhs_t;
+template [[host_name("qw3_matmul_q8_0_nax_direct_rhs")]] kernel qw3_matmul_q8_0_nax_direct_rhs_t qw3_matmul_q8_0_nax_direct_rhs<32, float>;
+template [[host_name("qw3_matmul_q8_0_nax_direct_rhs_n64")]] kernel qw3_matmul_q8_0_nax_direct_rhs_t qw3_matmul_q8_0_nax_direct_rhs<64, float>;
+template [[host_name("qw3_matmul_q8_0_nax_direct_rhs_n128")]] kernel qw3_matmul_q8_0_nax_direct_rhs_t qw3_matmul_q8_0_nax_direct_rhs<128, float>;
+typedef decltype(qw3_matmul_q8_0_nax_direct_rhs<32, half>) qw3_matmul_q8_0_nax_direct_rhs_f16_t;
+template [[host_name("qw3_matmul_q8_0_nax_direct_rhs_f16")]] kernel qw3_matmul_q8_0_nax_direct_rhs_f16_t qw3_matmul_q8_0_nax_direct_rhs<32, half>;
+template [[host_name("qw3_matmul_q8_0_nax_direct_rhs_n64_f16")]] kernel qw3_matmul_q8_0_nax_direct_rhs_f16_t qw3_matmul_q8_0_nax_direct_rhs<64, half>;
+template [[host_name("qw3_matmul_q8_0_nax_direct_rhs_n128_f16")]] kernel qw3_matmul_q8_0_nax_direct_rhs_f16_t qw3_matmul_q8_0_nax_direct_rhs<128, half>;
 #endif
 struct qw3_matvec_q8_0_pair_args { uint n_in; uint n_out; uint row_bytes; uint out_a_offset; uint out_b_offset; };
 kernel void qw3_matvec_q8_0_pair(constant qw3_matvec_q8_0_pair_args &args,
@@ -1776,10 +1781,18 @@ kernel void qw3_matmul_q2_k_mpp_direct(
     cT.store(tD.slice(r0, r1));
 }
 
-kernel void qw3_matmul_q2_k_mpp_staged128(
+inline half4 qw3_sign_xor_h4(half4 v, uint s4) {
+    ushort4 mask = ushort4((s4 & 1u) << 15u,
+                           (s4 & 2u) << 14u,
+                           (s4 & 4u) << 13u,
+                           (s4 & 8u) << 12u);
+    return as_type<half4>(as_type<ushort4>(v) ^ mask);
+}
+template <typename SrcT>
+kernel void qw3_matmul_q2_k_mpp_staged128_tpl(
     constant qw3_matmul_q8_0_batch_args &args,
     device const uchar *weights,
-    device const float *x,
+    device const SrcT *x,
     device float *out,
     threadgroup char *shmem [[threadgroup(0)]],
     uint2 group [[threadgroup_position_in_grid]],
@@ -1795,8 +1808,9 @@ kernel void qw3_matmul_q2_k_mpp_staged128(
     const int token0 = r1 + int(simd_group) * ROWS_PER_SG;
     const bool token_group_active = QW3_PARTIAL_LINEAR_TILE(token0, args.n_tokens);
     threadgroup half *sa = (threadgroup half *)shmem;
-    auto tA = tensor(sa, dextents<int32_t, 2>(STAGE_K, NR0));
-    device float *ptrB = (device float *)x + args.in_offset;
+    auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
+        sa, dextents<int32_t, 2>(STAGE_K, NR0));
+    device SrcT *ptrB = (device SrcT *)x + args.in_offset;
     auto tB = tensor(ptrB,
                     dextents<int32_t, 2>(int(args.n_in), int(args.n_tokens)),
                     array<int, 2>({1, int(args.in_stride)}));
@@ -1807,10 +1821,11 @@ kernel void qw3_matmul_q2_k_mpp_staged128(
         decltype(tB), decltype(tA), float>();
     for (uint16_t i = 0; i < cT.get_capacity(); i++)
         if (cT.is_valid_element(i)) cT[i] = 0.0f;
-    const int row = int(tid) / 2;
+    const int row = int(tid) >> 1;
     const int half_k = int(tid) & 1;
     const bool valid_row = r0 + row < int(args.n_out);
-    device const uchar *wrow = weights + uint64_t(r0 + row) * args.row_bytes;
+    device const uchar *wrow = weights + uint64_t(valid_row ? (r0 + row) : 0) * args.row_bytes;
+    threadgroup half4 *sa4_base = (threadgroup half4 *)(sa + row * STAGE_K + half_k * 16);
     for (uint stage_k = 0u; stage_k < args.n_in; stage_k += STAGE_K) {
         if (valid_row) {
             device const uchar *blk = wrow + uint64_t(stage_k >> 8u) * 84ull;
@@ -1820,29 +1835,36 @@ kernel void qw3_matmul_q2_k_mpp_staged128(
                 ushort(blk[80]) | (ushort(blk[81]) << 8u));
             const float dmin = qw3_f16_to_f32(
                 ushort(blk[82]) | (ushort(blk[83]) << 8u));
-            for (uint sub_k = 0u; sub_k < STAGE_K; sub_k += NK) {
-                const uint k0 = stage_k + sub_k + uint(half_k * 16);
-                for (int i = 0; i < 16; i++) {
-                    const uint local = (k0 + uint(i)) & 255u;
-                    const uint half_block = local >> 7u;
-                    const uint within = local & 127u;
-                    const uint j = within >> 5u;
-                    const uint within32 = within & 31u;
-                    const uint upper = within32 >> 4u;
-                    const uint l = within32 & 15u;
-                    const uint sc = uint(scales[
-                        half_block * 8u + 2u * j + upper]);
-                    const uint q = (uint(qs[half_block * 32u +
-                                        upper * 16u + l]) >> (2u * j)) & 3u;
-                    sa[row * STAGE_K + int(sub_k) + half_k * 16 + i] =
-                        half(d * float(sc & 15u) * float(q) -
-                             dmin * float(sc >> 4u));
+            for (uint sub = 0u; sub < 2u; sub++) {
+                const uint k0 = stage_k + sub * 32u + uint(half_k * 16);
+                const uint local = k0 & 255u;
+                const uint half_block = local >> 7u;
+                const uint within = local & 127u;
+                const uint j = within >> 5u;
+                const uint upper = (within & 31u) >> 4u;
+                const uint sc = uint(scales[half_block * 8u + 2u * j + upper]);
+                const float dl = d * float(sc & 15u);
+                const float ml = dmin * float(sc >> 4u);
+                const uint shift = 2u * j;
+                device const uchar *qp = qs + half_block * 32u + upper * 16u;
+                threadgroup half4 *sa4 = sa4_base + sub * 8u;
+#pragma unroll
+                for (uint g = 0u; g < 4u; g++) {
+                    const uint l = g * 4u;
+                    float4 q4 = float4(
+                        float((uint(qp[l + 0u]) >> shift) & 3u),
+                        float((uint(qp[l + 1u]) >> shift) & 3u),
+                        float((uint(qp[l + 2u]) >> shift) & 3u),
+                        float((uint(qp[l + 3u]) >> shift) & 3u));
+                    sa4[g] = half4(q4 * dl - ml);
                 }
             }
         } else {
-            for (uint sub_k = 0u; sub_k < STAGE_K; sub_k += NK)
-                for (int i = 0; i < 16; i++)
-                    sa[row * STAGE_K + int(sub_k) + half_k * 16 + i] = half(0.0f);
+            for (uint sub = 0u; sub < 2u; sub++) {
+                threadgroup half4 *sa4 = sa4_base + sub * 8u;
+                sa4[0] = half4(0.0f); sa4[1] = half4(0.0f);
+                sa4[2] = half4(0.0f); sa4[3] = half4(0.0f);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint sub_k = 0u; sub_k < STAGE_K; sub_k += NK) {
@@ -1859,6 +1881,10 @@ kernel void qw3_matmul_q2_k_mpp_staged128(
                     array<int, 2>({1, int(args.out_stride)}));
     if (token_group_active) cT.store(tD.slice(r0, token0));
 }
+typedef decltype(qw3_matmul_q2_k_mpp_staged128_tpl<float>) qw3_matmul_q2_k_mpp_staged128_f32_t;
+typedef decltype(qw3_matmul_q2_k_mpp_staged128_tpl<half>) qw3_matmul_q2_k_mpp_staged128_f16_t;
+template [[host_name("qw3_matmul_q2_k_mpp_staged128")]] kernel qw3_matmul_q2_k_mpp_staged128_f32_t qw3_matmul_q2_k_mpp_staged128_tpl<float>;
+template [[host_name("qw3_matmul_q2_k_mpp_staged128_f16")]] kernel qw3_matmul_q2_k_mpp_staged128_f16_t qw3_matmul_q2_k_mpp_staged128_tpl<half>;
 
 kernel void qw3_matmul_q3_k_mpp_direct(
     constant qw3_matmul_q8_0_batch_args &args,
@@ -1952,10 +1978,11 @@ kernel void qw3_matmul_q3_k_mpp_direct(
 /* Stage each 64x32 weight tile once, then let four independent simdgroups
  * multiply it by 32 input rows each.  This mirrors the high-reuse prefill
  * shape used by Splash while retaining the native GGUF Q3_K layout. */
-kernel void qw3_matmul_q3_k_mpp_staged128(
+template <typename SrcT>
+kernel void qw3_matmul_q3_k_mpp_staged128_tpl(
     constant qw3_matmul_q8_0_batch_args &args,
     device const uchar *weights,
-    device const float *x,
+    device const SrcT *x,
     device float *out,
     threadgroup char *shmem [[threadgroup(0)]],
     uint2 group [[threadgroup_position_in_grid]],
@@ -1971,8 +1998,9 @@ kernel void qw3_matmul_q3_k_mpp_staged128(
     const int token0 = r1 + int(simd_group) * ROWS_PER_SG;
     const bool token_group_active = QW3_PARTIAL_LINEAR_TILE(token0, args.n_tokens);
     threadgroup half *sa = (threadgroup half *)shmem;
-    auto tA = tensor(sa, dextents<int32_t, 2>(STAGE_K, NR0));
-    device float *ptrB = (device float *)x + args.in_offset;
+    auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
+        sa, dextents<int32_t, 2>(STAGE_K, NR0));
+    device SrcT *ptrB = (device SrcT *)x + args.in_offset;
     auto tB = tensor(ptrB,
                     dextents<int32_t, 2>(int(args.n_in), int(args.n_tokens)),
                     array<int, 2>({1, int(args.in_stride)}));
@@ -1985,10 +2013,11 @@ kernel void qw3_matmul_q3_k_mpp_staged128(
         if (cT.is_valid_element(i)) cT[i] = 0.0f;
     const uint kmask1 = 0x03030303u;
     const uint kmask2 = 0x0f0f0f0fu;
-    const int row = int(tid) / 2;
+    const int row = int(tid) >> 1;
     const int half_k = int(tid) & 1;
     const bool valid_row = r0 + row < int(args.n_out);
-    device const uchar *wrow = weights + uint64_t(r0 + row) * args.row_bytes;
+    device const uchar *wrow = weights + uint64_t(valid_row ? (r0 + row) : 0) * args.row_bytes;
+    threadgroup half4 *sa4_base = (threadgroup half4 *)(sa + row * STAGE_K + half_k * 16);
     for (uint stage_k = 0u; stage_k < args.n_in; stage_k += STAGE_K) {
         if (valid_row) {
             device const uchar *blk = wrow + uint64_t(stage_k >> 8u) * 110ull;
@@ -2009,8 +2038,8 @@ kernel void qw3_matmul_q3_k_mpp_staged128(
             aux[1] = (aux1 & kmask2) |
                      (((tmp >> 2u) & kmask1) << 4u);
             const float d = float(*((device const half *)(blk + 108u)));
-            for (uint sub_k = 0u; sub_k < STAGE_K; sub_k += NK) {
-                const uint k0 = stage_k + sub_k + uint(half_k * 16);
+            for (uint sub = 0u; sub < 2u; sub++) {
+                const uint k0 = stage_k + sub * 32u + uint(half_k * 16);
                 const uint local0 = k0 & 255u;
                 const uint half_block = local0 >> 7u;
                 const uint within = local0 & 127u;
@@ -2022,20 +2051,26 @@ kernel void qw3_matmul_q3_k_mpp_staged128(
                 const float ds = d * float(int(scale) - 32);
                 const uint shift = grp * 2u;
                 const uint mask = 1u << (half_block * 4u + grp);
-                const uint q_base = half_block * 32u + upper * 16u;
-                const uint h_base = upper * 16u;
-                for (int i = 0; i < 16; i++) {
-                    const uint l = uint(i);
-                    const int low = int((uint(blk[32u + q_base + l]) >> shift) & 3u);
-                    const int q = low - ((uint(blk[h_base + l]) & mask) ? 0 : 4);
-                    sa[row * STAGE_K + int(sub_k) + half_k * 16 + i] =
-                        half(ds * float(q));
+                device const uchar *qp = blk + 32u + half_block * 32u + upper * 16u;
+                device const uchar *hp = blk + upper * 16u;
+                threadgroup half4 *sa4 = sa4_base + sub * 8u;
+#pragma unroll
+                for (uint g = 0u; g < 4u; g++) {
+                    const uint l = g * 4u;
+                    float4 q4 = float4(
+                        float(int((uint(qp[l + 0u]) >> shift) & 3u) - ((uint(hp[l + 0u]) & mask) ? 0 : 4)),
+                        float(int((uint(qp[l + 1u]) >> shift) & 3u) - ((uint(hp[l + 1u]) & mask) ? 0 : 4)),
+                        float(int((uint(qp[l + 2u]) >> shift) & 3u) - ((uint(hp[l + 2u]) & mask) ? 0 : 4)),
+                        float(int((uint(qp[l + 3u]) >> shift) & 3u) - ((uint(hp[l + 3u]) & mask) ? 0 : 4)));
+                    sa4[g] = half4(q4 * ds);
                 }
             }
         } else {
-            for (uint sub_k = 0u; sub_k < STAGE_K; sub_k += NK)
-                for (int i = 0; i < 16; i++)
-                    sa[row * STAGE_K + int(sub_k) + half_k * 16 + i] = half(0.0f);
+            for (uint sub = 0u; sub < 2u; sub++) {
+                threadgroup half4 *sa4 = sa4_base + sub * 8u;
+                sa4[0] = half4(0.0f); sa4[1] = half4(0.0f);
+                sa4[2] = half4(0.0f); sa4[3] = half4(0.0f);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint sub_k = 0u; sub_k < STAGE_K; sub_k += NK) {
@@ -2052,6 +2087,10 @@ kernel void qw3_matmul_q3_k_mpp_staged128(
                     array<int, 2>({1, int(args.out_stride)}));
     if (token_group_active) cT.store(tD.slice(r0, token0));
 }
+typedef decltype(qw3_matmul_q3_k_mpp_staged128_tpl<float>) qw3_matmul_q3_k_mpp_staged128_f32_t;
+typedef decltype(qw3_matmul_q3_k_mpp_staged128_tpl<half>) qw3_matmul_q3_k_mpp_staged128_f16_t;
+template [[host_name("qw3_matmul_q3_k_mpp_staged128")]] kernel qw3_matmul_q3_k_mpp_staged128_f32_t qw3_matmul_q3_k_mpp_staged128_tpl<float>;
+template [[host_name("qw3_matmul_q3_k_mpp_staged128_f16")]] kernel qw3_matmul_q3_k_mpp_staged128_f16_t qw3_matmul_q3_k_mpp_staged128_tpl<half>;
 
 /* Q4_K and Q5_K share scale/min packing; Q5_K adds one high bit per value.
  * A uniform format flag keeps the 64x32 tiled path usable for both GGUF types. */
@@ -2147,10 +2186,11 @@ kernel void qw3_matmul_q4_q5_k_mpp_direct(
     cT.store(tD.slice(r0, r1));
 }
 
-kernel void qw3_matmul_q4_q5_k_mpp_staged128(
+template <typename SrcT>
+kernel void qw3_matmul_q4_q5_k_mpp_staged128_tpl(
     constant qw3_matmul_k_batch_args &args,
     device const uchar *weights,
-    device const float *x,
+    device const SrcT *x,
     device float *out,
     threadgroup char *shmem [[threadgroup(0)]],
     uint2 group [[threadgroup_position_in_grid]],
@@ -2166,8 +2206,9 @@ kernel void qw3_matmul_q4_q5_k_mpp_staged128(
     const int token0 = r1 + int(simd_group) * ROWS_PER_SG;
     const bool token_group_active = QW3_PARTIAL_LINEAR_TILE(token0, args.n_tokens);
     threadgroup half *sa = (threadgroup half *)shmem;
-    auto tA = tensor(sa, dextents<int32_t, 2>(STAGE_K, NR0));
-    device float *ptrB = (device float *)x + args.in_offset;
+    auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
+        sa, dextents<int32_t, 2>(STAGE_K, NR0));
+    device SrcT *ptrB = (device SrcT *)x + args.in_offset;
     auto tB = tensor(ptrB,
                     dextents<int32_t, 2>(int(args.n_in), int(args.n_tokens)),
                     array<int, 2>({1, int(args.in_stride)}));
@@ -2181,10 +2222,11 @@ kernel void qw3_matmul_q4_q5_k_mpp_staged128(
     const bool is_q5 = args.is_q5 != 0u;
     const uint64_t block_bytes = is_q5 ? 176ull : 144ull;
     const uint ql_offset = is_q5 ? 48u : 16u;
-    const int row = int(tid) / 2;
+    const int row = int(tid) >> 1;
     const int half_k = int(tid) & 1;
     const bool valid_row = r0 + row < int(args.n_out);
-    device const uchar *wrow = weights + uint64_t(r0 + row) * args.row_bytes;
+    device const uchar *wrow = weights + uint64_t(valid_row ? (r0 + row) : 0) * args.row_bytes;
+    threadgroup half4 *sa4_base = (threadgroup half4 *)(sa + row * STAGE_K + half_k * 16);
     for (uint stage_k = 0u; stage_k < args.n_in; stage_k += STAGE_K) {
         if (valid_row) {
             device const uchar *blk = wrow + uint64_t(stage_k >> 8u) * block_bytes;
@@ -2214,19 +2256,33 @@ kernel void qw3_matmul_q4_q5_k_mpp_staged128(
                 const float ml = dmin * float(mn);
                 const uint high_mask = 1u << g;
                 const bool high_nibble = (g & 1u) != 0u;
-                for (int i = 0; i < 16; i++) {
-                    const uint l = l0 + uint(i);
-                    const uint packed = uint(qgroup[i]);
-                    uint q = high_nibble ? packed >> 4u : packed & 15u;
-                    if (is_q5 && (uint(qh[l]) & high_mask)) q += 16u;
-                    sa[row * STAGE_K + int(sub * 32u) + half_k * 16 + i] =
-                        half(dl * float(q) - ml);
+                threadgroup half4 *sa4 = sa4_base + sub * 8u;
+#pragma unroll
+                for (uint grp = 0u; grp < 4u; grp++) {
+                    const uint i0 = grp * 4u;
+                    const uint p0 = uint(qgroup[i0 + 0u]);
+                    const uint p1 = uint(qgroup[i0 + 1u]);
+                    const uint p2 = uint(qgroup[i0 + 2u]);
+                    const uint p3 = uint(qgroup[i0 + 3u]);
+                    uint q0 = high_nibble ? (p0 >> 4u) : (p0 & 15u);
+                    uint q1 = high_nibble ? (p1 >> 4u) : (p1 & 15u);
+                    uint q2 = high_nibble ? (p2 >> 4u) : (p2 & 15u);
+                    uint q3 = high_nibble ? (p3 >> 4u) : (p3 & 15u);
+                    if (is_q5) {
+                        if (uint(qh[l0 + i0 + 0u]) & high_mask) q0 += 16u;
+                        if (uint(qh[l0 + i0 + 1u]) & high_mask) q1 += 16u;
+                        if (uint(qh[l0 + i0 + 2u]) & high_mask) q2 += 16u;
+                        if (uint(qh[l0 + i0 + 3u]) & high_mask) q3 += 16u;
+                    }
+                    sa4[grp] = half4(float4(float(q0), float(q1), float(q2), float(q3)) * dl - ml);
                 }
             }
         } else {
-            for (uint sub_k = 0u; sub_k < STAGE_K; sub_k += NK)
-                for (int i = 0; i < 16; i++)
-                    sa[row * STAGE_K + int(sub_k) + half_k * 16 + i] = half(0.0f);
+            for (uint sub = 0u; sub < 2u; sub++) {
+                threadgroup half4 *sa4 = sa4_base + sub * 8u;
+                sa4[0] = half4(0.0f); sa4[1] = half4(0.0f);
+                sa4[2] = half4(0.0f); sa4[3] = half4(0.0f);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint sub_k = 0u; sub_k < STAGE_K; sub_k += NK) {
@@ -2243,6 +2299,10 @@ kernel void qw3_matmul_q4_q5_k_mpp_staged128(
                     array<int, 2>({1, int(args.out_stride)}));
     if (token_group_active) cT.store(tD.slice(r0, token0));
 }
+typedef decltype(qw3_matmul_q4_q5_k_mpp_staged128_tpl<float>) qw3_matmul_q4_q5_k_mpp_staged128_f32_t;
+typedef decltype(qw3_matmul_q4_q5_k_mpp_staged128_tpl<half>) qw3_matmul_q4_q5_k_mpp_staged128_f16_t;
+template [[host_name("qw3_matmul_q4_q5_k_mpp_staged128")]] kernel qw3_matmul_q4_q5_k_mpp_staged128_f32_t qw3_matmul_q4_q5_k_mpp_staged128_tpl<float>;
+template [[host_name("qw3_matmul_q4_q5_k_mpp_staged128_f16")]] kernel qw3_matmul_q4_q5_k_mpp_staged128_f16_t qw3_matmul_q4_q5_k_mpp_staged128_tpl<half>;
 #endif
 inline float qw3_iq2_grid_value(ushort packed, uint j) {
     const uint k = (uint(packed) >> (2u * j)) & 3u;
@@ -2695,11 +2755,11 @@ typedef decltype(qw3_matmul_lowbit_mpp_direct<false>) qw3_matmul_lowbit_mpp_t;
 template [[host_name("qw3_matmul_iq2_xxs_mpp_direct")]] kernel qw3_matmul_lowbit_mpp_t qw3_matmul_lowbit_mpp_direct<false>;
 template [[host_name("qw3_matmul_iq1_mpp_direct")]] kernel qw3_matmul_lowbit_mpp_t qw3_matmul_lowbit_mpp_direct<true>;
 
-template<bool IQ1>
+template<bool IQ1, typename SrcT = float>
 kernel void qw3_matmul_lowbit_mpp_staged128(
     constant qw3_matmul_q8_0_batch_args &args,
     device const uchar *weights,
-    device const float *x,
+    device const SrcT *x,
     device float *out,
     device const ushort *grid_table,
     device const uchar *sign_table,
@@ -2717,8 +2777,9 @@ kernel void qw3_matmul_lowbit_mpp_staged128(
     const int token0 = r1 + int(simd_group) * ROWS_PER_SG;
     const bool token_group_active = QW3_PARTIAL_LINEAR_TILE(token0, args.n_tokens);
     threadgroup half *sa = (threadgroup half *)shmem;
-    auto tA = tensor(sa, dextents<int32_t, 2>(STAGE_K, NR0));
-    device float *ptrB = (device float *)x + args.in_offset;
+    auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
+        sa, dextents<int32_t, 2>(STAGE_K, NR0));
+    device SrcT *ptrB = (device SrcT *)x + args.in_offset;
     auto tB = tensor(ptrB,
                     dextents<int32_t, 2>(int(args.n_in), int(args.n_tokens)),
                     array<int, 2>({1, int(args.in_stride)}));
@@ -2729,31 +2790,34 @@ kernel void qw3_matmul_lowbit_mpp_staged128(
         decltype(tB), decltype(tA), float>();
     for (uint16_t i = 0; i < cT.get_capacity(); i++)
         if (cT.is_valid_element(i)) cT[i] = 0.0f;
-    const int row = int(tid) / 2;
+    const int row = int(tid) >> 1;
     const int half_k = int(tid) & 1;
     const bool valid_row = r0 + row < int(args.n_out);
-    device const uchar *wrow = weights + uint64_t(r0 + row) * args.row_bytes;
+    device const uchar *wrow = weights + uint64_t(valid_row ? (r0 + row) : 0) * args.row_bytes;
+    threadgroup half4 *sa4_base = (threadgroup half4 *)(sa + row * STAGE_K + half_k * 16);
     const uint block_bytes = IQ1 ? (args.row_bytes / (args.n_in / 256u)) : 66u;
     for (uint stage_k = 0u; stage_k < args.n_in; stage_k += STAGE_K) {
         if (valid_row) {
             device const uchar *blk = wrow + uint64_t(stage_k >> 8u) * uint64_t(block_bytes);
             if (IQ1) {
-                for (uint sub_k = 0u; sub_k < STAGE_K; sub_k += NK) {
-                    const uint k0 = stage_k + sub_k + uint(half_k * 16);
-                    for (uint sub = 0; sub < 2u; sub++) {
-                        uint lane = (k0 & 255u) / 8u + sub;
+                for (uint sub = 0u; sub < 2u; sub++) {
+                    const uint k0 = stage_k + sub * 32u + uint(half_k * 16);
+                    threadgroup half4 *sa4 = sa4_base + sub * 8u;
+                    for (uint s = 0; s < 2u; s++) {
+                        uint lane = (k0 & 255u) / 8u + s;
                         qw3_iq1_group values = qw3_unpack_iq1_group(blk, block_bytes, lane, grid_table);
-                        for (uint j = 0; j < 8u; j++)
-                            sa[row * STAGE_K + int(sub_k) + half_k * 16 + int(sub * 8u + j)] =
-                                half(qw3_iq1_weight(values, j));
+                        sa4[s * 2u + 0u] = half4(qw3_iq1_weight(values, 0u), qw3_iq1_weight(values, 1u),
+                                                 qw3_iq1_weight(values, 2u), qw3_iq1_weight(values, 3u));
+                        sa4[s * 2u + 1u] = half4(qw3_iq1_weight(values, 4u), qw3_iq1_weight(values, 5u),
+                                                 qw3_iq1_weight(values, 6u), qw3_iq1_weight(values, 7u));
                     }
                 }
             } else {
                 const float d = qw3_f16_to_f32(
                     ushort(blk[0]) | (ushort(blk[1]) << 8u));
                 device const uchar *qs = blk + 2u;
-                for (uint sub_k = 0u; sub_k < STAGE_K; sub_k += NK) {
-                    const uint k0 = stage_k + sub_k + uint(half_k * 16);
+                for (uint sub = 0u; sub < 2u; sub++) {
+                    const uint k0 = stage_k + sub * 32u + uint(half_k * 16);
                     const uint il = (k0 & 255u) >> 4u;
                     const uint ib32 = il >> 1u;
                     const uint half16 = il & 1u;
@@ -2765,20 +2829,23 @@ kernel void qw3_matmul_lowbit_mpp_staged128(
                     const ushort grid1 = grid_table[uint(q[2u * half16 + 1u])];
                     const uint sign0 = uint(sign_table[(packed >> (14u * half16)) & 127u]);
                     const uint sign1 = uint(sign_table[(packed >> (14u * half16 + 7u)) & 127u]);
-                    for (uint i = 0; i < 8u; i++) {
-                        const float s0 = (sign0 & (1u << i)) ? -1.0f : 1.0f;
-                        const float s1 = (sign1 & (1u << i)) ? -1.0f : 1.0f;
-                        sa[row * STAGE_K + int(sub_k) + half_k * 16 + int(i)] =
-                            half(db * qw3_iq2_grid_value(grid0, i) * s0);
-                        sa[row * STAGE_K + int(sub_k) + half_k * 16 + 8 + int(i)] =
-                            half(db * qw3_iq2_grid_value(grid1, i) * s1);
-                    }
+                    threadgroup half4 *sa4 = sa4_base + sub * 8u;
+                    sa4[0] = qw3_sign_xor_h4(half4(float4(qw3_iq2_grid_value(grid0, 0u), qw3_iq2_grid_value(grid0, 1u),
+                                                          qw3_iq2_grid_value(grid0, 2u), qw3_iq2_grid_value(grid0, 3u)) * db), sign0);
+                    sa4[1] = qw3_sign_xor_h4(half4(float4(qw3_iq2_grid_value(grid0, 4u), qw3_iq2_grid_value(grid0, 5u),
+                                                          qw3_iq2_grid_value(grid0, 6u), qw3_iq2_grid_value(grid0, 7u)) * db), sign0 >> 4u);
+                    sa4[2] = qw3_sign_xor_h4(half4(float4(qw3_iq2_grid_value(grid1, 0u), qw3_iq2_grid_value(grid1, 1u),
+                                                          qw3_iq2_grid_value(grid1, 2u), qw3_iq2_grid_value(grid1, 3u)) * db), sign1);
+                    sa4[3] = qw3_sign_xor_h4(half4(float4(qw3_iq2_grid_value(grid1, 4u), qw3_iq2_grid_value(grid1, 5u),
+                                                          qw3_iq2_grid_value(grid1, 6u), qw3_iq2_grid_value(grid1, 7u)) * db), sign1 >> 4u);
                 }
             }
         } else {
-            for (uint sub_k = 0u; sub_k < STAGE_K; sub_k += NK)
-                for (int i = 0; i < 16; i++)
-                    sa[row * STAGE_K + int(sub_k) + half_k * 16 + i] = half(0.0f);
+            for (uint sub = 0u; sub < 2u; sub++) {
+                threadgroup half4 *sa4 = sa4_base + sub * 8u;
+                sa4[0] = half4(0.0f); sa4[1] = half4(0.0f);
+                sa4[2] = half4(0.0f); sa4[3] = half4(0.0f);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint sub_k = 0u; sub_k < STAGE_K; sub_k += NK) {
@@ -2796,9 +2863,12 @@ kernel void qw3_matmul_lowbit_mpp_staged128(
     if (token_group_active) cT.store(tD.slice(r0, token0));
 }
 
-typedef decltype(qw3_matmul_lowbit_mpp_staged128<false>) qw3_matmul_lowbit_mpp_staged128_t;
-template [[host_name("qw3_matmul_iq2_xxs_mpp_staged128")]] kernel qw3_matmul_lowbit_mpp_staged128_t qw3_matmul_lowbit_mpp_staged128<false>;
-template [[host_name("qw3_matmul_iq1_mpp_staged128")]] kernel qw3_matmul_lowbit_mpp_staged128_t qw3_matmul_lowbit_mpp_staged128<true>;
+typedef decltype(qw3_matmul_lowbit_mpp_staged128<false, float>) qw3_matmul_lowbit_mpp_staged128_t;
+typedef decltype(qw3_matmul_lowbit_mpp_staged128<false, half>) qw3_matmul_lowbit_mpp_staged128_f16_t;
+template [[host_name("qw3_matmul_iq2_xxs_mpp_staged128")]] kernel qw3_matmul_lowbit_mpp_staged128_t qw3_matmul_lowbit_mpp_staged128<false, float>;
+template [[host_name("qw3_matmul_iq1_mpp_staged128")]] kernel qw3_matmul_lowbit_mpp_staged128_t qw3_matmul_lowbit_mpp_staged128<true, float>;
+template [[host_name("qw3_matmul_iq2_xxs_mpp_staged128_f16")]] kernel qw3_matmul_lowbit_mpp_staged128_f16_t qw3_matmul_lowbit_mpp_staged128<false, half>;
+template [[host_name("qw3_matmul_iq1_mpp_staged128_f16")]] kernel qw3_matmul_lowbit_mpp_staged128_f16_t qw3_matmul_lowbit_mpp_staged128<true, half>;
 
 kernel void qw3_matmul_iq2_xs_mpp_direct(
     constant qw3_matmul_q8_0_batch_args &args,
@@ -2879,10 +2949,11 @@ kernel void qw3_matmul_iq2_xs_mpp_direct(
     cT.store(tD.slice(r0, r1));
 }
 
-kernel void qw3_matmul_iq2_xs_mpp_staged128(
+template <typename SrcT>
+kernel void qw3_matmul_iq2_xs_mpp_staged128_tpl(
     constant qw3_matmul_q8_0_batch_args &args,
     device const uchar *weights,
-    device const float *x,
+    device const SrcT *x,
     device float *out,
     device const ushort *grid_table,
     device const uchar *sign_table,
@@ -2900,8 +2971,9 @@ kernel void qw3_matmul_iq2_xs_mpp_staged128(
     const int token0 = r1 + int(simd_group) * ROWS_PER_SG;
     const bool token_group_active = QW3_PARTIAL_LINEAR_TILE(token0, args.n_tokens);
     threadgroup half *sa = (threadgroup half *)shmem;
-    auto tA = tensor(sa, dextents<int32_t, 2>(STAGE_K, NR0));
-    device float *ptrB = (device float *)x + args.in_offset;
+    auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
+        sa, dextents<int32_t, 2>(STAGE_K, NR0));
+    device SrcT *ptrB = (device SrcT *)x + args.in_offset;
     auto tB = tensor(ptrB,
                     dextents<int32_t, 2>(int(args.n_in), int(args.n_tokens)),
                     array<int, 2>({1, int(args.in_stride)}));
@@ -2912,10 +2984,11 @@ kernel void qw3_matmul_iq2_xs_mpp_staged128(
         decltype(tB), decltype(tA), float>();
     for (uint16_t i = 0; i < cT.get_capacity(); i++)
         if (cT.is_valid_element(i)) cT[i] = 0.0f;
-    const int row = int(tid) / 2;
+    const int row = int(tid) >> 1;
     const int half_k = int(tid) & 1;
     const bool valid_row = r0 + row < int(args.n_out);
-    device const uchar *wrow = weights + uint64_t(r0 + row) * args.row_bytes;
+    device const uchar *wrow = weights + uint64_t(valid_row ? (r0 + row) : 0) * args.row_bytes;
+    threadgroup half4 *sa4_base = (threadgroup half4 *)(sa + row * STAGE_K + half_k * 16);
     for (uint stage_k = 0u; stage_k < args.n_in; stage_k += STAGE_K) {
         if (valid_row) {
             device const uchar *blk = wrow + uint64_t(stage_k >> 8u) * 74ull;
@@ -2923,8 +2996,8 @@ kernel void qw3_matmul_iq2_xs_mpp_staged128(
                 ushort(blk[0]) | (ushort(blk[1]) << 8u));
             device const uchar *qs = blk + 2u;
             device const uchar *scales = qs + 64u;
-            for (uint sub_k = 0u; sub_k < STAGE_K; sub_k += NK) {
-                const uint k0 = stage_k + sub_k + uint(half_k * 16);
+            for (uint sub = 0u; sub < 2u; sub++) {
+                const uint k0 = stage_k + sub * 32u + uint(half_k * 16);
                 const uint il = (k0 & 255u) >> 4u;
                 const uint ib32 = il >> 1u;
                 const uint half16 = il & 1u;
@@ -2937,19 +3010,22 @@ kernel void qw3_matmul_iq2_xs_mpp_staged128(
                 const ushort grid1 = grid_table[q1 & 511u];
                 const uint sign0 = uint(sign_table[q0 >> 9u]);
                 const uint sign1 = uint(sign_table[q1 >> 9u]);
-                for (uint i = 0; i < 8u; i++) {
-                    const float s0 = (sign0 & (1u << i)) ? -1.0f : 1.0f;
-                    const float s1 = (sign1 & (1u << i)) ? -1.0f : 1.0f;
-                    sa[row * STAGE_K + int(sub_k) + half_k * 16 + int(i)] =
-                        half(db * qw3_iq2_grid_value(grid0, i) * s0);
-                    sa[row * STAGE_K + int(sub_k) + half_k * 16 + 8 + int(i)] =
-                        half(db * qw3_iq2_grid_value(grid1, i) * s1);
-                }
+                threadgroup half4 *sa4 = sa4_base + sub * 8u;
+                sa4[0] = qw3_sign_xor_h4(half4(float4(qw3_iq2_grid_value(grid0, 0u), qw3_iq2_grid_value(grid0, 1u),
+                                                      qw3_iq2_grid_value(grid0, 2u), qw3_iq2_grid_value(grid0, 3u)) * db), sign0);
+                sa4[1] = qw3_sign_xor_h4(half4(float4(qw3_iq2_grid_value(grid0, 4u), qw3_iq2_grid_value(grid0, 5u),
+                                                      qw3_iq2_grid_value(grid0, 6u), qw3_iq2_grid_value(grid0, 7u)) * db), sign0 >> 4u);
+                sa4[2] = qw3_sign_xor_h4(half4(float4(qw3_iq2_grid_value(grid1, 0u), qw3_iq2_grid_value(grid1, 1u),
+                                                      qw3_iq2_grid_value(grid1, 2u), qw3_iq2_grid_value(grid1, 3u)) * db), sign1);
+                sa4[3] = qw3_sign_xor_h4(half4(float4(qw3_iq2_grid_value(grid1, 4u), qw3_iq2_grid_value(grid1, 5u),
+                                                      qw3_iq2_grid_value(grid1, 6u), qw3_iq2_grid_value(grid1, 7u)) * db), sign1 >> 4u);
             }
         } else {
-            for (uint sub_k = 0u; sub_k < STAGE_K; sub_k += NK)
-                for (int i = 0; i < 16; i++)
-                    sa[row * STAGE_K + int(sub_k) + half_k * 16 + i] = half(0.0f);
+            for (uint sub = 0u; sub < 2u; sub++) {
+                threadgroup half4 *sa4 = sa4_base + sub * 8u;
+                sa4[0] = half4(0.0f); sa4[1] = half4(0.0f);
+                sa4[2] = half4(0.0f); sa4[3] = half4(0.0f);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint sub_k = 0u; sub_k < STAGE_K; sub_k += NK) {
@@ -2966,6 +3042,10 @@ kernel void qw3_matmul_iq2_xs_mpp_staged128(
                     array<int, 2>({1, int(args.out_stride)}));
     if (token_group_active) cT.store(tD.slice(r0, token0));
 }
+typedef decltype(qw3_matmul_iq2_xs_mpp_staged128_tpl<float>) qw3_matmul_iq2_xs_mpp_staged128_f32_t;
+typedef decltype(qw3_matmul_iq2_xs_mpp_staged128_tpl<half>) qw3_matmul_iq2_xs_mpp_staged128_f16_t;
+template [[host_name("qw3_matmul_iq2_xs_mpp_staged128")]] kernel qw3_matmul_iq2_xs_mpp_staged128_f32_t qw3_matmul_iq2_xs_mpp_staged128_tpl<float>;
+template [[host_name("qw3_matmul_iq2_xs_mpp_staged128_f16")]] kernel qw3_matmul_iq2_xs_mpp_staged128_f16_t qw3_matmul_iq2_xs_mpp_staged128_tpl<half>;
 
 kernel void qw3_matmul_iq2_s_mpp_direct(
     constant qw3_matmul_q8_0_batch_args &args,
@@ -3048,10 +3128,11 @@ kernel void qw3_matmul_iq2_s_mpp_direct(
     cT.store(tD.slice(r0, r1));
 }
 
-kernel void qw3_matmul_iq2_s_mpp_staged128(
+template <typename SrcT>
+kernel void qw3_matmul_iq2_s_mpp_staged128_tpl(
     constant qw3_matmul_q8_0_batch_args &args,
     device const uchar *weights,
-    device const float *x,
+    device const SrcT *x,
     device float *out,
     device const ushort *grid_table,
     threadgroup char *shmem [[threadgroup(0)]],
@@ -3068,8 +3149,9 @@ kernel void qw3_matmul_iq2_s_mpp_staged128(
     const int token0 = r1 + int(simd_group) * ROWS_PER_SG;
     const bool token_group_active = QW3_PARTIAL_LINEAR_TILE(token0, args.n_tokens);
     threadgroup half *sa = (threadgroup half *)shmem;
-    auto tA = tensor(sa, dextents<int32_t, 2>(STAGE_K, NR0));
-    device float *ptrB = (device float *)x + args.in_offset;
+    auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
+        sa, dextents<int32_t, 2>(STAGE_K, NR0));
+    device SrcT *ptrB = (device SrcT *)x + args.in_offset;
     auto tB = tensor(ptrB,
                     dextents<int32_t, 2>(int(args.n_in), int(args.n_tokens)),
                     array<int, 2>({1, int(args.in_stride)}));
@@ -3080,10 +3162,11 @@ kernel void qw3_matmul_iq2_s_mpp_staged128(
         decltype(tB), decltype(tA), float>();
     for (uint16_t i = 0; i < cT.get_capacity(); i++)
         if (cT.is_valid_element(i)) cT[i] = 0.0f;
-    const int row = int(tid) / 2;
+    const int row = int(tid) >> 1;
     const int half_k = int(tid) & 1;
     const bool valid_row = r0 + row < int(args.n_out);
-    device const uchar *wrow = weights + uint64_t(r0 + row) * args.row_bytes;
+    device const uchar *wrow = weights + uint64_t(valid_row ? (r0 + row) : 0) * args.row_bytes;
+    threadgroup half4 *sa4_base = (threadgroup half4 *)(sa + row * STAGE_K + half_k * 16);
     for (uint stage_k = 0u; stage_k < args.n_in; stage_k += STAGE_K) {
         if (valid_row) {
             device const uchar *blk = wrow + uint64_t(stage_k >> 8u) * 82ull;
@@ -3093,8 +3176,8 @@ kernel void qw3_matmul_iq2_s_mpp_staged128(
             device const uchar *signs = qs + 32u;
             device const uchar *qh = qs + 64u;
             device const uchar *scales = qh + 8u;
-            for (uint sub_k = 0u; sub_k < STAGE_K; sub_k += NK) {
-                const uint k0 = stage_k + sub_k + uint(half_k * 16);
+            for (uint sub = 0u; sub < 2u; sub++) {
+                const uint k0 = stage_k + sub * 32u + uint(half_k * 16);
                 const uint il = (k0 & 255u) >> 4u;
                 const uint ib32 = il >> 1u;
                 const uint half16 = il & 1u;
@@ -3107,19 +3190,22 @@ kernel void qw3_matmul_iq2_s_mpp_staged128(
                 const ushort grid1 = grid_table[uint(q[1]) | ((qh4 << 6u) & 0x300u)];
                 const uint sign0 = uint(sgn[0]);
                 const uint sign1 = uint(sgn[1]);
-                for (uint i = 0; i < 8u; i++) {
-                    const float s0 = (sign0 & (1u << i)) ? -1.0f : 1.0f;
-                    const float s1 = (sign1 & (1u << i)) ? -1.0f : 1.0f;
-                    sa[row * STAGE_K + int(sub_k) + half_k * 16 + int(i)] =
-                        half(db * qw3_iq2_grid_value(grid0, i) * s0);
-                    sa[row * STAGE_K + int(sub_k) + half_k * 16 + 8 + int(i)] =
-                        half(db * qw3_iq2_grid_value(grid1, i) * s1);
-                }
+                threadgroup half4 *sa4 = sa4_base + sub * 8u;
+                sa4[0] = qw3_sign_xor_h4(half4(float4(qw3_iq2_grid_value(grid0, 0u), qw3_iq2_grid_value(grid0, 1u),
+                                                      qw3_iq2_grid_value(grid0, 2u), qw3_iq2_grid_value(grid0, 3u)) * db), sign0);
+                sa4[1] = qw3_sign_xor_h4(half4(float4(qw3_iq2_grid_value(grid0, 4u), qw3_iq2_grid_value(grid0, 5u),
+                                                      qw3_iq2_grid_value(grid0, 6u), qw3_iq2_grid_value(grid0, 7u)) * db), sign0 >> 4u);
+                sa4[2] = qw3_sign_xor_h4(half4(float4(qw3_iq2_grid_value(grid1, 0u), qw3_iq2_grid_value(grid1, 1u),
+                                                      qw3_iq2_grid_value(grid1, 2u), qw3_iq2_grid_value(grid1, 3u)) * db), sign1);
+                sa4[3] = qw3_sign_xor_h4(half4(float4(qw3_iq2_grid_value(grid1, 4u), qw3_iq2_grid_value(grid1, 5u),
+                                                      qw3_iq2_grid_value(grid1, 6u), qw3_iq2_grid_value(grid1, 7u)) * db), sign1 >> 4u);
             }
         } else {
-            for (uint sub_k = 0u; sub_k < STAGE_K; sub_k += NK)
-                for (int i = 0; i < 16; i++)
-                    sa[row * STAGE_K + int(sub_k) + half_k * 16 + i] = half(0.0f);
+            for (uint sub = 0u; sub < 2u; sub++) {
+                threadgroup half4 *sa4 = sa4_base + sub * 8u;
+                sa4[0] = half4(0.0f); sa4[1] = half4(0.0f);
+                sa4[2] = half4(0.0f); sa4[3] = half4(0.0f);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint sub_k = 0u; sub_k < STAGE_K; sub_k += NK) {
@@ -3136,6 +3222,10 @@ kernel void qw3_matmul_iq2_s_mpp_staged128(
                     array<int, 2>({1, int(args.out_stride)}));
     if (token_group_active) cT.store(tD.slice(r0, token0));
 }
+typedef decltype(qw3_matmul_iq2_s_mpp_staged128_tpl<float>) qw3_matmul_iq2_s_mpp_staged128_f32_t;
+typedef decltype(qw3_matmul_iq2_s_mpp_staged128_tpl<half>) qw3_matmul_iq2_s_mpp_staged128_f16_t;
+template [[host_name("qw3_matmul_iq2_s_mpp_staged128")]] kernel qw3_matmul_iq2_s_mpp_staged128_f32_t qw3_matmul_iq2_s_mpp_staged128_tpl<float>;
+template [[host_name("qw3_matmul_iq2_s_mpp_staged128_f16")]] kernel qw3_matmul_iq2_s_mpp_staged128_f16_t qw3_matmul_iq2_s_mpp_staged128_tpl<half>;
 #endif
 inline float qw3_iq3xxs_dot_block(device const uchar *blk,
                                   device const float *xx,
@@ -3577,12 +3667,13 @@ kernel void qw3_matmul_iq3_xxs_mpp_direct(
     cT.store(tD.slice(r0, r1));
 }
 
-kernel void qw3_matmul_iq3_xxs_mpp_staged128(
+template <typename SrcT>
+kernel void qw3_matmul_iq3_xxs_mpp_staged128_tpl(
     constant qw3_matmul_q8_0_batch_args &args,
     device const uchar *weights,
-    device const float *x,
+    device const SrcT *x,
     device float *out,
-    device const ushort *grid_table,
+    device const half4 *grid_table,
     device const uchar *sign_table,
     threadgroup char *shmem [[threadgroup(0)]],
     uint2 group [[threadgroup_position_in_grid]],
@@ -3598,8 +3689,9 @@ kernel void qw3_matmul_iq3_xxs_mpp_staged128(
     const int token0 = r1 + int(simd_group) * ROWS_PER_SG;
     const bool token_group_active = QW3_PARTIAL_LINEAR_TILE(token0, args.n_tokens);
     threadgroup half *sa = (threadgroup half *)shmem;
-    auto tA = tensor(sa, dextents<int32_t, 2>(STAGE_K, NR0));
-    device float *ptrB = (device float *)x + args.in_offset;
+    auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
+        sa, dextents<int32_t, 2>(STAGE_K, NR0));
+    device SrcT *ptrB = (device SrcT *)x + args.in_offset;
     auto tB = tensor(ptrB,
                     dextents<int32_t, 2>(int(args.n_in), int(args.n_tokens)),
                     array<int, 2>({1, int(args.in_stride)}));
@@ -3610,52 +3702,39 @@ kernel void qw3_matmul_iq3_xxs_mpp_staged128(
         decltype(tB), decltype(tA), float>();
     for (uint16_t i = 0; i < cT.get_capacity(); i++)
         if (cT.is_valid_element(i)) cT[i] = 0.0f;
-    const int row = int(tid) / 2;
+    const int row = int(tid) >> 1;
     const int half_k = int(tid) & 1;
     const bool valid_row = r0 + row < int(args.n_out);
-    device const uchar *wrow = weights + uint64_t(r0 + row) * args.row_bytes;
+    device const uchar *wrow = weights + uint64_t(valid_row ? (r0 + row) : 0) * args.row_bytes;
+    threadgroup half4 *sa4_base = (threadgroup half4 *)(sa + row * STAGE_K + half_k * 16);
     for (uint stage_k = 0u; stage_k < args.n_in; stage_k += STAGE_K) {
         if (valid_row) {
             device const uchar *blk = wrow + uint64_t(stage_k >> 8u) * 98ull;
-            const float d = qw3_f16_to_f32(
-                ushort(blk[0]) | (ushort(blk[1]) << 8u));
+            const float d = float(*((device const half *)blk));
             device const uchar *qs = blk + 2u;
             device const uchar *ss = qs + 64u;
-            for (uint sub_k = 0u; sub_k < STAGE_K; sub_k += NK) {
-                const uint k0 = stage_k + sub_k + uint(half_k * 16);
-                const uint il = (k0 & 255u) >> 4u;
-                const uint ib32 = il >> 1u;
-                const uint half16 = il & 1u;
-                device const uchar *q3 = qs + 8u * ib32;
+            const uint ib0 = (stage_k & 255u) >> 5u;
+            for (uint sub = 0u; sub < 2u; sub++) {
+                const uint ib32 = ib0 + sub;
+                device const uchar *q3 = qs + 8u * ib32 + 4u * uint(half_k);
                 device const uchar *sp = ss + 4u * ib32;
                 const uint packed = uint(sp[0]) | (uint(sp[1]) << 8u) |
                     (uint(sp[2]) << 16u) | (uint(sp[3]) << 24u);
                 const float db = d * (0.5f + float(packed >> 28u)) * 0.5f;
-                const uint sign0 = uint(sign_table[(packed >> (14u * half16)) & 127u]);
-                const uint sign1 = uint(sign_table[(packed >> (14u * half16 + 7u)) & 127u]);
-                const ushort grid0 = grid_table[uint(q3[4u * half16])];
-                const ushort grid1 = grid_table[uint(q3[4u * half16 + 1u])];
-                const ushort grid2 = grid_table[uint(q3[4u * half16 + 2u])];
-                const ushort grid3 = grid_table[uint(q3[4u * half16 + 3u])];
-                for (uint i = 0; i < 4u; i++) {
-                    const float s00 = (sign0 & (1u << i)) ? -1.0f : 1.0f;
-                    const float s01 = (sign0 & (1u << (i + 4u))) ? -1.0f : 1.0f;
-                    const float s10 = (sign1 & (1u << i)) ? -1.0f : 1.0f;
-                    const float s11 = (sign1 & (1u << (i + 4u))) ? -1.0f : 1.0f;
-                    sa[row * STAGE_K + int(sub_k) + half_k * 16 + int(i)] =
-                        half(db * qw3_iq3xxs_grid_value(grid0, i) * s00);
-                    sa[row * STAGE_K + int(sub_k) + half_k * 16 + 4 + int(i)] =
-                        half(db * qw3_iq3xxs_grid_value(grid1, i) * s01);
-                    sa[row * STAGE_K + int(sub_k) + half_k * 16 + 8 + int(i)] =
-                        half(db * qw3_iq3xxs_grid_value(grid2, i) * s10);
-                    sa[row * STAGE_K + int(sub_k) + half_k * 16 + 12 + int(i)] =
-                        half(db * qw3_iq3xxs_grid_value(grid3, i) * s11);
-                }
+                const uint sign0 = uint(sign_table[(packed >> (14u * uint(half_k))) & 127u]);
+                const uint sign1 = uint(sign_table[(packed >> (14u * uint(half_k) + 7u)) & 127u]);
+                threadgroup half4 *sa4 = sa4_base + sub * 8u;
+                sa4[0] = qw3_sign_xor_h4(half4(float4(grid_table[uint(q3[0])]) * db), sign0);
+                sa4[1] = qw3_sign_xor_h4(half4(float4(grid_table[uint(q3[1])]) * db), sign0 >> 4u);
+                sa4[2] = qw3_sign_xor_h4(half4(float4(grid_table[uint(q3[2])]) * db), sign1);
+                sa4[3] = qw3_sign_xor_h4(half4(float4(grid_table[uint(q3[3])]) * db), sign1 >> 4u);
             }
         } else {
-            for (uint sub_k = 0u; sub_k < STAGE_K; sub_k += NK)
-                for (int i = 0; i < 16; i++)
-                    sa[row * STAGE_K + int(sub_k) + half_k * 16 + i] = half(0.0f);
+            for (uint sub = 0u; sub < 2u; sub++) {
+                threadgroup half4 *sa4 = sa4_base + sub * 8u;
+                sa4[0] = half4(0.0f); sa4[1] = half4(0.0f);
+                sa4[2] = half4(0.0f); sa4[3] = half4(0.0f);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint sub_k = 0u; sub_k < STAGE_K; sub_k += NK) {
@@ -3672,6 +3751,10 @@ kernel void qw3_matmul_iq3_xxs_mpp_staged128(
                     array<int, 2>({1, int(args.out_stride)}));
     if (token_group_active) cT.store(tD.slice(r0, token0));
 }
+typedef decltype(qw3_matmul_iq3_xxs_mpp_staged128_tpl<float>) qw3_matmul_iq3_xxs_mpp_staged128_f32_t;
+typedef decltype(qw3_matmul_iq3_xxs_mpp_staged128_tpl<half>) qw3_matmul_iq3_xxs_mpp_staged128_f16_t;
+template [[host_name("qw3_matmul_iq3_xxs_mpp_staged128")]] kernel qw3_matmul_iq3_xxs_mpp_staged128_f32_t qw3_matmul_iq3_xxs_mpp_staged128_tpl<float>;
+template [[host_name("qw3_matmul_iq3_xxs_mpp_staged128_f16")]] kernel qw3_matmul_iq3_xxs_mpp_staged128_f16_t qw3_matmul_iq3_xxs_mpp_staged128_tpl<half>;
 
 kernel void qw3_matmul_q6_k_mpp_direct(
     constant qw3_matmul_q8_0_batch_args &args,
@@ -3744,10 +3827,11 @@ kernel void qw3_matmul_q6_k_mpp_direct(
     cT.store(tD.slice(r0, r1));
 }
 
-kernel void qw3_matmul_q6_k_mpp_staged128(
+template <typename SrcT>
+kernel void qw3_matmul_q6_k_mpp_staged128_tpl(
     constant qw3_matmul_q8_0_batch_args &args,
     device const uchar *weights,
-    device const float *x,
+    device const SrcT *x,
     device float *out,
     threadgroup char *shmem [[threadgroup(0)]],
     uint2 group [[threadgroup_position_in_grid]],
@@ -3763,8 +3847,9 @@ kernel void qw3_matmul_q6_k_mpp_staged128(
     const int token0 = r1 + int(simd_group) * ROWS_PER_SG;
     const bool token_group_active = QW3_PARTIAL_LINEAR_TILE(token0, args.n_tokens);
     threadgroup half *sa = (threadgroup half *)shmem;
-    auto tA = tensor(sa, dextents<int32_t, 2>(STAGE_K, NR0));
-    device float *ptrB = (device float *)x + args.in_offset;
+    auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
+        sa, dextents<int32_t, 2>(STAGE_K, NR0));
+    device SrcT *ptrB = (device SrcT *)x + args.in_offset;
     auto tB = tensor(ptrB,
                     dextents<int32_t, 2>(int(args.n_in), int(args.n_tokens)),
                     array<int, 2>({1, int(args.in_stride)}));
@@ -3823,6 +3908,10 @@ kernel void qw3_matmul_q6_k_mpp_staged128(
                     array<int, 2>({1, int(args.out_stride)}));
     if (token_group_active) cT.store(tD.slice(r0, token0));
 }
+typedef decltype(qw3_matmul_q6_k_mpp_staged128_tpl<float>) qw3_matmul_q6_k_mpp_staged128_f32_t;
+typedef decltype(qw3_matmul_q6_k_mpp_staged128_tpl<half>) qw3_matmul_q6_k_mpp_staged128_f16_t;
+template [[host_name("qw3_matmul_q6_k_mpp_staged128")]] kernel qw3_matmul_q6_k_mpp_staged128_f32_t qw3_matmul_q6_k_mpp_staged128_tpl<float>;
+template [[host_name("qw3_matmul_q6_k_mpp_staged128_f16")]] kernel qw3_matmul_q6_k_mpp_staged128_f16_t qw3_matmul_q6_k_mpp_staged128_tpl<half>;
 #endif
 kernel void qw3_matvec_q6_k_fast(constant qw3_matvec_q8_0_args &args,
                                  device const uchar *weights,

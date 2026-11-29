@@ -264,6 +264,15 @@ int qw3_metal_session_batch_dense_ffn_mixed(qw3_metal_session *s,
     uint64_t up_offset, uint32_t up_type,
     uint64_t down_offset, uint32_t down_type,
     uint32_t n_tokens, uint32_t n_embd, uint32_t n_ff);
+int qw3_metal_session_batch_dense_ffn_mixed_next_norm(qw3_metal_session *s,
+    uint64_t gate_offset, uint32_t gate_type,
+    uint64_t up_offset, uint32_t up_type,
+    uint64_t down_offset, uint32_t down_type,
+    uint32_t n_tokens, uint32_t n_embd, uint32_t n_ff,
+    uint64_t next_norm_offset, float eps, int next_write_f32);
+int qw3_metal_session_batch_rmsnorm_weight_f32_x0_to_x1_ex(
+    qw3_metal_session *s, uint64_t weight_offset, uint32_t n_tokens,
+    uint32_t n, float eps, int write_f32);
 /* M5 dense prefill policy and direct strided-kernel availability. */
 int qw3_metal_dense_prefill_fast_enabled(uint32_t n_tokens);
 int qw3_metal_dense_prefill_strided_enabled(uint32_t type, uint32_t n_tokens);
@@ -314,6 +323,11 @@ int qw3_metal_session_batch_dense_gqa_output_add_layout(
     qw3_metal_session *s, uint64_t weight_offset, uint32_t weight_type,
     uint32_t n_tokens, uint32_t n_in, uint32_t n_embd,
     uint32_t input_offset, uint32_t input_stride);
+int qw3_metal_session_batch_dense_gqa_output_residual_rmsnorm_layout(
+    qw3_metal_session *s, uint64_t weight_offset, uint32_t weight_type,
+    uint32_t n_tokens, uint32_t n_in, uint32_t n_embd,
+    uint32_t input_offset, uint32_t input_stride,
+    uint64_t norm_weight_offset, float eps, int write_f32);
 int qw3_metal_session_matvec_iq3_s_pair_x1_to_scratch(
     qw3_metal_session *s, uint64_t gate_offset, uint64_t up_offset,
     uint32_t n_in, uint32_t n_out);
