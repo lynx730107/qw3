@@ -298,6 +298,9 @@ static id<MTLComputePipelineState> g_deltanet_fused_gdn_cache64_pipeline;
 static id<MTLComputePipelineState> g_deltanet_batch_fused_gdn_pipeline;
 static id<MTLComputePipelineState> g_deltanet_batch_recur_tiled_pipeline;
 static id<MTLComputePipelineState> g_deltanet_batch_recur_packed8_pipeline;
+static id<MTLComputePipelineState> g_deltanet_batch_prep_gates_pipeline;
+static id<MTLComputePipelineState> g_deltanet_batch_recur_packed8_precomp_pipeline;
+static id<MTLComputePipelineState> g_deltanet_batch_recur_wy32_pipeline;
 static id<MTLComputePipelineState> g_deltanet_batch_recur_tiled2_pipeline;
 static id<MTLComputePipelineState> g_deltanet_batch_recur_tiled4_pipeline;
 static id<MTLComputePipelineState> g_deltanet_batch_gated_rmsnorm_pipeline;
@@ -322,6 +325,7 @@ static id<MTLComputePipelineState> g_matmul_iq2_s_mpp_staged128_f16_pipeline;
 static id<MTLComputePipelineState> g_matmul_iq3_xxs_mpp_staged128_f16_pipeline;
 static id<MTLComputePipelineState> g_matmul_iq3_s_mpp_staged128_k64_f16_pipeline;
 static id<MTLComputePipelineState> g_matmul_iq4_xs_mpp_staged128_f16_pipeline;
+static NSMutableDictionary<NSNumber *, id<MTLComputePipelineState>> *g_dense_ffn_gu_pipelines;
 static id<MTLComputePipelineState> g_round_f16_inplace_pipeline;
 static id<MTLComputePipelineState> g_copy_rows_pipeline;
 static id<MTLComputePipelineState> g_scale_pipeline;
@@ -2985,6 +2989,19 @@ static int qw3_metal_compile_kernels(void) {
             [g_device newComputePipelineStateWithFunction:fn error:&error];
         if (g_deltanet_batch_recur_packed8_pipeline.maxTotalThreadsPerThreadgroup < 128)
             g_deltanet_batch_recur_packed8_pipeline = nil;
+        fn = [g_library newFunctionWithName:@"qw3_deltanet_batch_prep_gates"];
+        if (fn) g_deltanet_batch_prep_gates_pipeline =
+            [g_device newComputePipelineStateWithFunction:fn error:&error];
+        fn = [g_library newFunctionWithName:@"qw3_deltanet_batch_recur_packed8_precomp"];
+        if (fn) g_deltanet_batch_recur_packed8_precomp_pipeline =
+            [g_device newComputePipelineStateWithFunction:fn error:&error];
+        if (g_deltanet_batch_recur_packed8_precomp_pipeline.maxTotalThreadsPerThreadgroup < 128)
+            g_deltanet_batch_recur_packed8_precomp_pipeline = nil;
+        fn = [g_library newFunctionWithName:@"qw3_deltanet_batch_recur_wy32"];
+        if (fn) g_deltanet_batch_recur_wy32_pipeline =
+            [g_device newComputePipelineStateWithFunction:fn error:&error];
+        if (g_deltanet_batch_recur_wy32_pipeline.maxTotalThreadsPerThreadgroup < 128)
+            g_deltanet_batch_recur_wy32_pipeline = nil;
     }
     fn = [g_library newFunctionWithName:@"qw3_deltanet_batch_recur_tiled4"];
     if (!fn) {
@@ -3378,10 +3395,17 @@ int qw3_metal_begin_commands(void) {
 int qw3_metal_begin_dense_layer_commands(void) {
     if (!g_initialized && !qw3_metal_init()) return 0;
     if (g_batch_cb) return 0;
-    g_batch_concurrent = 0;
-    g_batch_separate_encoders = 1;
+    const char *conc_env = getenv("QW3_METAL_DENSE_PREFILL_CONCURRENT");
+    const int use_conc = conc_env && strcmp(conc_env, "1") == 0;
+    const char *single_env = getenv("QW3_METAL_DENSE_PREFILL_SINGLE_ENCODER");
+    const int use_single = !single_env || strcmp(single_env, "0") != 0;
+    g_batch_concurrent = use_conc ? 1 : 0;
+    g_batch_separate_encoders = (use_conc || use_single) ? 0 : 1;
     g_batch_cb = [g_queue commandBuffer];
-    if (!g_batch_cb) g_batch_separate_encoders = 0;
+    if (!g_batch_cb) {
+        g_batch_concurrent = 0;
+        g_batch_separate_encoders = 0;
+    }
     return g_batch_cb != nil;
 }
 
@@ -3890,6 +3914,15 @@ static int qw3_metal_session_ensure_flash_attn_buffers(QW3MetalSessionObj *obj,
         block_bytes > (uint64_t)NSUIntegerMax ||
         pad_bytes > (uint64_t)NSUIntegerMax) {
         return 0;
+    }
+
+    const int need_realloc =
+        (!obj.flashAttnOut || obj.flashAttnOut.length < out_bytes) ||
+        (!obj.flashAttnMask || obj.flashAttnMask.length < mask_bytes) ||
+        (!obj.flashAttnBlock || obj.flashAttnBlock.length < block_bytes) ||
+        (!obj.flashAttnPad || obj.flashAttnPad.length < pad_bytes);
+    if (need_realloc && [g_pending_cbs count] != 0) {
+        if (!qw3_metal_wait_pending_command_buffers("flash attn buffer grow")) return 0;
     }
 
     if (!obj.flashAttnOut || obj.flashAttnOut.length < out_bytes) {
@@ -6290,6 +6323,9 @@ static int qw3_metal_session_ensure_prefill_scratch(QW3MetalSessionObj *obj,
                                                      uint64_t bytes) {
     if (!obj || n_tokens == 0 || bytes == 0) return 0;
     if (!obj.prefillScratch || obj.prefillScratch.length < bytes) {
+        if (obj.prefillScratch && [g_pending_cbs count] != 0) {
+            if (!qw3_metal_wait_pending_command_buffers("prefill scratch grow")) return 0;
+        }
         obj.prefillScratch = qw3_metal_new_private_buffer(bytes);
     }
     if (!obj.prefillScratch) return 0;
@@ -7770,6 +7806,164 @@ int qw3_metal_session_copy_dense_hidden_to_inner(qw3_metal_session *s,
                                              "dense FFN hidden copy");
 }
 
+static int qw3_metal_dense_ffn_gu_type_supported(uint32_t type) {
+    switch (type) {
+        case 11u: case 12u: case 13u: case 14u:
+        case 16u: case 17u: case 18u: case 19u:
+        case 21u: case 22u: case 23u: case 29u:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+static uint64_t qw3_metal_dense_ffn_gu_row_bytes(uint32_t type, uint32_t n_in) {
+    const uint64_t nblk = (uint64_t)(n_in / 256u);
+    switch (type) {
+        case 11u: return nblk * 110ull;
+        case 12u: return nblk * 144ull;
+        case 13u: return nblk * 176ull;
+        case 14u: return nblk * 210ull;
+        case 16u: return nblk * 66ull;
+        case 17u: return nblk * 74ull;
+        case 18u: return nblk * 98ull;
+        case 19u: return nblk * 50ull;
+        case 21u: return nblk * 110ull;
+        case 22u: return nblk * 82ull;
+        case 23u: return nblk * 136ull;
+        case 29u: return nblk * 56ull;
+        default: return 0ull;
+    }
+}
+
+static id<MTLBuffer> qw3_metal_dense_ffn_gu_grid_buffer(uint32_t type,
+                                                        id<MTLBuffer> signs_fallback) {
+    id<MTLBuffer> grid = nil;
+    switch (type) {
+        case 18u:
+            return qw3_metal_iq3xxs_expanded_kgrid_buffer();
+        case 21u:
+            return qw3_metal_iq3s_expanded_kgrid_buffer();
+        case 22u:
+            if (!qw3_metal_dense_iq_buffers(NULL, NULL, &grid, NULL)) return nil;
+            return grid;
+        case 17u:
+            if (!qw3_metal_dense_iq_buffers(NULL, &grid, NULL, NULL)) return nil;
+            return grid;
+        case 16u:
+            return g_iq2xxs_kgrid_buffer;
+        case 19u:
+        case 29u:
+            return g_iq1_grid_buffer;
+        case 11u:
+        case 12u:
+        case 13u:
+        case 14u:
+        case 23u:
+            return signs_fallback;
+        default:
+            return nil;
+    }
+}
+
+static id<MTLComputePipelineState> qw3_metal_dense_ffn_gu_pipeline(
+    uint32_t gate_type, uint32_t up_type, int out_f16) {
+    if (!g_library) return nil;
+    if (!g_dense_ffn_gu_pipelines) {
+        g_dense_ffn_gu_pipelines = [[NSMutableDictionary alloc] init];
+    }
+    const uint32_t key_val = ((gate_type & 63u) << 7) |
+                             ((up_type & 63u) << 1) |
+                             (out_f16 ? 1u : 0u);
+    NSNumber *key = @(key_val);
+    id<MTLComputePipelineState> cached = g_dense_ffn_gu_pipelines[key];
+    if (cached) return cached;
+    MTLFunctionConstantValues *fc = [[MTLFunctionConstantValues alloc] init];
+    uint32_t g_val = gate_type;
+    uint32_t u_val = up_type;
+    bool out_f16_val = out_f16 ? true : false;
+    [fc setConstantValue:&g_val type:MTLDataTypeUInt atIndex:710];
+    [fc setConstantValue:&u_val type:MTLDataTypeUInt atIndex:711];
+    [fc setConstantValue:&out_f16_val type:MTLDataTypeBool atIndex:712];
+    NSError *err = nil;
+    id<MTLFunction> fn = [g_library newFunctionWithName:@"qw3_dense_ffn_gate_up_swiglu_staged128_f16"
+                                         constantValues:fc
+                                                  error:&err];
+    if (!fn) {
+        fprintf(stderr, "qw3: Metal function qw3_dense_ffn_gate_up_swiglu_staged128_f16 (%u,%u,%d) failed: %s\n",
+                gate_type, up_type, out_f16,
+                err ? [[err localizedDescription] UTF8String] : "not found");
+        return nil;
+    }
+    id<MTLComputePipelineState> pipe = [g_device newComputePipelineStateWithFunction:fn error:&err];
+    if (!pipe) {
+        fprintf(stderr, "qw3: Metal pipeline qw3_dense_ffn_gate_up_swiglu_staged128_f16 (%u,%u,%d) failed: %s\n",
+                gate_type, up_type, out_f16,
+                err ? [[err localizedDescription] UTF8String] : "error");
+        return nil;
+    }
+    g_dense_ffn_gu_pipelines[key] = pipe;
+    return pipe;
+}
+
+static int qw3_metal_encode_dense_ffn_gate_up_swiglu(
+    QW3MetalSessionObj *obj, id<MTLCommandBuffer> cb,
+    uint64_t gate_offset, uint32_t gate_type,
+    uint64_t up_offset, uint32_t up_type,
+    uint32_t n_tokens, uint32_t n_embd, uint32_t n_ff,
+    id<MTLBuffer> src_f16, id<MTLBuffer> dst, int out_f16) {
+    if (!obj || !cb || !src_f16 || !dst || !n_tokens || !n_embd || !n_ff ||
+        (n_embd % 256u) != 0u) return 0;
+    const uint64_t gate_row_bytes = qw3_metal_dense_ffn_gu_row_bytes(gate_type, n_embd);
+    const uint64_t up_row_bytes = qw3_metal_dense_ffn_gu_row_bytes(up_type, n_embd);
+    if (!gate_row_bytes || !up_row_bytes ||
+        gate_row_bytes > UINT32_MAX || up_row_bytes > UINT32_MAX) return 0;
+    const uint64_t gate_bytes = gate_row_bytes * n_ff;
+    const uint64_t up_bytes = up_row_bytes * n_ff;
+    const uint64_t x_bytes = (uint64_t)n_tokens * n_embd * sizeof(uint16_t);
+    const uint64_t out_bytes = (uint64_t)n_tokens * n_ff * (out_f16 ? sizeof(uint16_t) : sizeof(float));
+    if (gate_bytes > UINT32_MAX || up_bytes > UINT32_MAX ||
+        src_f16.length < x_bytes || dst.length < out_bytes) return 0;
+    id<MTLBuffer> signs = nil;
+    if (!qw3_metal_dense_iq_buffers(&signs, NULL, NULL, NULL) || !signs) return 0;
+    id<MTLBuffer> gate_grid = qw3_metal_dense_ffn_gu_grid_buffer(gate_type, signs);
+    id<MTLBuffer> up_grid = qw3_metal_dense_ffn_gu_grid_buffer(up_type, signs);
+    if (!gate_grid || !up_grid) return 0;
+    id<MTLComputePipelineState> pipe = qw3_metal_dense_ffn_gu_pipeline(gate_type, up_type, out_f16);
+    if (!pipe) return 0;
+    uint64_t gate_inner = 0, up_inner = 0;
+    id<MTLBuffer> gate_w = qw3_metal_model_view_for(gate_offset, gate_bytes, &gate_inner);
+    id<MTLBuffer> up_w = qw3_metal_model_view_for(up_offset, up_bytes, &up_inner);
+    if (!gate_w || !up_w) return 0;
+    struct {
+        uint32_t n_in;
+        uint32_t n_out;
+        uint32_t gate_row_bytes;
+        uint32_t up_row_bytes;
+        uint32_t n_tokens;
+        uint32_t in_stride;
+    } args = {
+        n_embd, n_ff, (uint32_t)gate_row_bytes, (uint32_t)up_row_bytes, n_tokens, n_embd
+    };
+    const uint32_t staged_tiles = 1u + (n_tokens - 1u) / 128u;
+    id<MTLComputeCommandEncoder> enc = qw3_metal_compute_encoder(cb);
+    if (!enc) return 0;
+    [enc setComputePipelineState:pipe];
+    [enc setBytes:&args length:sizeof(args) atIndex:0];
+    [enc setBuffer:gate_w offset:(NSUInteger)gate_inner atIndex:1];
+    [enc setBuffer:up_w offset:(NSUInteger)up_inner atIndex:2];
+    [enc setBuffer:src_f16 offset:0 atIndex:3];
+    [enc setBuffer:dst offset:0 atIndex:4];
+    [enc setBuffer:gate_grid offset:0 atIndex:5];
+    [enc setBuffer:up_grid offset:0 atIndex:6];
+    [enc setBuffer:signs offset:0 atIndex:7];
+    [enc setThreadgroupMemoryLength:8192u atIndex:0];
+    [enc dispatchThreadgroups:MTLSizeMake(staged_tiles, (n_ff + 31u) / 32u, 1u)
+        threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+    qw3_metal_end_compute_encoder(cb, enc);
+    return 1;
+}
+
 /* Supported projections run across tokens; unsupported gate/up rows
  * must have been copied into denseBatchGate/Up during the attention pass.
  * When down is unsupported, the SwiGLU result remains in denseBatchGate for
@@ -7801,18 +7995,28 @@ int qw3_metal_session_batch_dense_ffn_mixed_next_norm(qw3_metal_session *s,
         g_moe_iq3_s_prefill_pair_mapped_mpp_pipeline != nil;
     const int paired_iq3_s = iq3_pair_eligible &&
         (enable_pair || !g_round_f16_inplace_pipeline);
-    const int gate_f16 = !paired_iq3_s && gate_batch && obj.prefillX1F16 &&
-        qw3_metal_dense_type_has_f16_staged128(gate_type, n_tokens);
-    const int up_f16 = !paired_iq3_s && up_batch && obj.prefillX1F16 &&
-        qw3_metal_dense_type_has_f16_staged128(up_type, n_tokens);
+    const char *fused_gu_env = getenv("QW3_METAL_DENSE_PREFILL_FUSED_GU");
+    const int fused_gu_enabled = !fused_gu_env || strcmp(fused_gu_env, "0") != 0;
     const int down_f16 = !paired_iq3_s && down_batch && obj.denseBatchGateF16 &&
         g_silu_mul_to_f16_pipeline != nil &&
         qw3_metal_dense_type_has_f16_staged128(down_type, n_tokens);
+    const int fused_gu = fused_gu_enabled && !paired_iq3_s &&
+        gate_batch && up_batch && obj.prefillX1F16 &&
+        qw3_metal_dense_f16_x1_enabled(n_tokens) &&
+        qw3_metal_dense_staged_rows(n_tokens) &&
+        qw3_metal_staged128_enabled() &&
+        qw3_metal_dense_ffn_gu_type_supported(gate_type) &&
+        qw3_metal_dense_ffn_gu_type_supported(up_type) &&
+        qw3_metal_dense_ffn_gu_pipeline(gate_type, up_type, down_f16) != nil;
+    const int gate_f16 = !paired_iq3_s && !fused_gu && gate_batch && obj.prefillX1F16 &&
+        qw3_metal_dense_type_has_f16_staged128(gate_type, n_tokens);
+    const int up_f16 = !paired_iq3_s && !fused_gu && up_batch && obj.prefillX1F16 &&
+        qw3_metal_dense_type_has_f16_staged128(up_type, n_tokens);
 
     int owned = 0;
     id<MTLCommandBuffer> cb = qw3_metal_command_buffer(&owned);
     if (!cb) return 0;
-    if (iq3_pair_eligible && !paired_iq3_s && !(gate_f16 && up_f16)) {
+    if (iq3_pair_eligible && !paired_iq3_s && !fused_gu && !(gate_f16 && up_f16)) {
         /* Preserve the pair kernel's F16 activation rounding. X1 is FFN-only
          * here and is overwritten by the next layer's normalization. */
         const uint32_t count = n_tokens * n_embd;
@@ -7825,8 +8029,15 @@ int qw3_metal_session_batch_dense_ffn_mixed_next_norm(qw3_metal_session *s,
         [round_enc dispatchThreads:MTLSizeMake(count, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(round_threads, 1, 1)];
         qw3_metal_end_compute_encoder(cb, round_enc);
+        if (!qw3_metal_batch_barrier()) return 0;
     }
-    if ((paired_iq3_s && !qw3_metal_encode_dense_iq3_s_gate_up(
+    if (fused_gu) {
+        if (!qw3_metal_encode_dense_ffn_gate_up_swiglu(
+                obj, cb, gate_offset, gate_type, up_offset, up_type,
+                n_tokens, n_embd, n_ff, obj.prefillX1F16,
+                down_f16 ? obj.denseBatchGateF16 : obj.denseBatchGate,
+                down_f16)) return 0;
+    } else if ((paired_iq3_s && !qw3_metal_encode_dense_iq3_s_gate_up(
             obj, cb, gate_offset, up_offset,
             n_tokens, n_embd, n_ff)) ||
         (!paired_iq3_s && gate_batch && !qw3_metal_encode_dense_batch_matmul_ex(
@@ -7841,7 +8052,8 @@ int qw3_metal_session_batch_dense_ffn_mixed_next_norm(qw3_metal_session *s,
     };
     id<MTLComputeCommandEncoder> enc = nil;
     NSUInteger threads = 0;
-    if (!paired_iq3_s) {
+    if (!paired_iq3_s && !fused_gu) {
+        if (!qw3_metal_batch_barrier()) return 0;
         enc = qw3_metal_compute_encoder(cb);
         if (down_f16) {
             [enc setComputePipelineState:g_silu_mul_to_f16_pipeline];
@@ -7865,10 +8077,12 @@ int qw3_metal_session_batch_dense_ffn_mixed_next_norm(qw3_metal_session *s,
     }
 
     if (down_batch) {
+        if (!qw3_metal_batch_barrier()) return 0;
         if (!qw3_metal_encode_dense_batch_matmul_ex(
                 obj, cb, down_offset, down_type, n_tokens, n_ff, n_embd,
                 down_f16 ? obj.denseBatchGateF16 : obj.denseBatchGate,
                 obj.denseBatchDown, down_f16)) return 0;
+        if (!qw3_metal_batch_barrier()) return 0;
         if (next_norm_offset) {
             uint64_t norm_inner = 0;
             id<MTLBuffer> wb = qw3_metal_model_view_for(
@@ -8372,6 +8586,7 @@ int qw3_metal_session_batch_dense_gqa_output_residual_rmsnorm_layout(
             input_stride ? obj.prefillScratch : obj.prefillX1, obj.denseBatchDown,
             input_stride ? input_offset : 0, input_stride ? input_stride : n_in,
             0, n_embd)) return 0;
+    if (!qw3_metal_batch_barrier()) return 0;
     const int use_f16_out = qw3_metal_dense_f16_x1_enabled(n_tokens) && obj.prefillX1F16;
     id<MTLComputeCommandEncoder> enc = qw3_metal_compute_encoder(cb);
     NSUInteger threads = 0;
@@ -9361,28 +9576,62 @@ int qw3_metal_session_batch_deltanet_fused_gdn_from_scratch(
     const int use_packed8 = use_tiled2 && obj.densePrefill && head_dim == 128u &&
         qw3_metal_dense_prefill_fast_enabled(n_tokens) &&
         g_deltanet_batch_recur_packed8_pipeline;
+    const char *wy_env = getenv("QW3_METAL_BATCH_GDN_WY");
+    const int use_wy32 = use_packed8 && n_tokens >= 32u &&
+        g_deltanet_batch_recur_wy32_pipeline &&
+        (wy_env && strcmp(wy_env, "1") == 0);
+    const char *precomp_env = getenv("QW3_METAL_BATCH_GDN_PRECOMP");
+    const int use_packed8_precomp = use_packed8 && !use_wy32 &&
+        g_deltanet_batch_prep_gates_pipeline &&
+        g_deltanet_batch_recur_packed8_precomp_pipeline &&
+        (!precomp_env || strcmp(precomp_env, "0") != 0);
     int owned = 0;
     id<MTLCommandBuffer> cb = qw3_metal_command_buffer(&owned);
     id<MTLComputeCommandEncoder> enc = qw3_metal_compute_encoder(cb);
     if (use_tiled) {
-        [enc setComputePipelineState:use_packed8 ?
-         g_deltanet_batch_recur_packed8_pipeline :
-         use_tiled4 ? g_deltanet_batch_recur_tiled4_pipeline :
-         use_tiled2 ?
-         g_deltanet_batch_recur_tiled2_pipeline :
-         g_deltanet_batch_recur_tiled_pipeline];
-        [enc setBytes:&args length:sizeof(args) atIndex:0];
-        [enc setBuffer:obj.deltanetState offset:(NSUInteger)state_offset atIndex:1];
-        [enc setBuffer:obj.prefillScratch offset:0 atIndex:2];
-        [enc setBuffer:dtb offset:(NSUInteger)dt_inner atIndex:3];
-        [enc setBuffer:ab offset:(NSUInteger)a_inner atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake((use_packed8 || use_tiled4) ?
-                                              (NSUInteger)(head_dim + 15u) / 16u :
-                                              use_tiled2 ?
-                                              (NSUInteger)(head_dim + 7u) / 8u :
-                                              (NSUInteger)(head_dim + 3u) / 4u,
-                                              v_heads, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (use_packed8_precomp) {
+            [enc setComputePipelineState:g_deltanet_batch_prep_gates_pipeline];
+            [enc setBytes:&args length:sizeof(args) atIndex:0];
+            [enc setBuffer:obj.prefillScratch offset:0 atIndex:1];
+            [enc setBuffer:dtb offset:(NSUInteger)dt_inner atIndex:2];
+            [enc setBuffer:ab offset:(NSUInteger)a_inner atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(v_heads, n_tokens, 1)
+                threadsPerThreadgroup:MTLSizeMake(MIN((NSUInteger)v_heads, (NSUInteger)64), 1, 1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc setComputePipelineState:g_deltanet_batch_recur_packed8_precomp_pipeline];
+            [enc setBytes:&args length:sizeof(args) atIndex:0];
+            [enc setBuffer:obj.deltanetState offset:(NSUInteger)state_offset atIndex:1];
+            [enc setBuffer:obj.prefillScratch offset:0 atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(head_dim + 15u) / 16u,
+                                                  v_heads, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            [enc setComputePipelineState:use_wy32 ?
+             g_deltanet_batch_recur_wy32_pipeline :
+             use_packed8 ?
+             g_deltanet_batch_recur_packed8_pipeline :
+             use_tiled4 ? g_deltanet_batch_recur_tiled4_pipeline :
+             use_tiled2 ?
+             g_deltanet_batch_recur_tiled2_pipeline :
+             g_deltanet_batch_recur_tiled_pipeline];
+            [enc setBytes:&args length:sizeof(args) atIndex:0];
+            [enc setBuffer:obj.deltanetState offset:(NSUInteger)state_offset atIndex:1];
+            [enc setBuffer:obj.prefillScratch offset:0 atIndex:2];
+            [enc setBuffer:dtb offset:(NSUInteger)dt_inner atIndex:3];
+            [enc setBuffer:ab offset:(NSUInteger)a_inner atIndex:4];
+            if (use_wy32) {
+                [enc setThreadgroupMemoryLength:28672u atIndex:0];
+            }
+            [enc dispatchThreadgroups:MTLSizeMake(use_wy32 ?
+                                                  (NSUInteger)(head_dim / 32u) :
+                                                  (use_packed8 || use_tiled4) ?
+                                                  (NSUInteger)(head_dim + 15u) / 16u :
+                                                  use_tiled2 ?
+                                                  (NSUInteger)(head_dim + 7u) / 8u :
+                                                  (NSUInteger)(head_dim + 3u) / 4u,
+                                                  v_heads, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         [enc setComputePipelineState:g_deltanet_batch_gated_rmsnorm_pipeline];
         [enc setBytes:&args length:sizeof(args) atIndex:0];
@@ -15200,6 +15449,7 @@ static int qw3_metal_session_try_batch_gqa_flash_attn_from_scratch(
                                               1)
              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         qw3_metal_end_compute_encoder(cb, enc);
+        if (!qw3_metal_batch_barrier()) return 0;
     }
     if (has_kvpad) {
         qw3_metal_flash_attn_pad_args pad_args = {
@@ -15254,6 +15504,9 @@ static int qw3_metal_session_try_batch_gqa_flash_attn_from_scratch(
                                               1)
              threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         qw3_metal_end_compute_encoder(cb, enc);
+    }
+    if (has_kvpad || flash_mask_status == 1) {
+        if (!qw3_metal_batch_barrier()) return 0;
     }
 
     id<MTLComputeCommandEncoder> enc = qw3_metal_compute_encoder(cb);
@@ -16738,6 +16991,10 @@ void qw3_metal_cleanup(void) {
     g_deltanet_batch_fused_gdn_pipeline = nil;
     g_deltanet_batch_recur_tiled_pipeline = nil;
     g_deltanet_batch_recur_packed8_pipeline = nil;
+    g_deltanet_batch_prep_gates_pipeline = nil;
+    g_deltanet_batch_recur_packed8_precomp_pipeline = nil;
+    g_deltanet_batch_recur_wy32_pipeline = nil;
+    g_dense_ffn_gu_pipelines = nil;
     g_deltanet_batch_recur_tiled2_pipeline = nil;
     g_deltanet_batch_recur_tiled4_pipeline = nil;
     g_deltanet_batch_gated_rmsnorm_pipeline = nil;

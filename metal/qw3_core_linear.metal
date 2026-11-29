@@ -7271,3 +7271,352 @@ kernel void qw3_inkling_rmsnorm_pair_batch(
     const float scale = rsqrt(ss / float(width) + 1.0e-6f);
     for (uint i = tid; i < width; i += 128u) dst[i] = src[i] * scale;
 }
+
+#ifdef QW3_METAL_HAS_TENSOR
+constant uint qw3_dense_gu_gate_type [[function_constant(710)]];
+constant uint qw3_dense_gu_up_type   [[function_constant(711)]];
+constant bool qw3_dense_gu_out_f16   [[function_constant(712)]];
+
+struct qw3_dense_ffn_gu_args {
+    uint n_in;
+    uint n_out;
+    uint gate_row_bytes;
+    uint up_row_bytes;
+    uint n_tokens;
+    uint in_stride;
+};
+
+static inline void qw3_dense_gu_dequant_32_sa4(
+    uint wtype,
+    device const uchar *wrow,
+    uint k0,
+    device const uchar *grid,
+    device const uchar *sign_table,
+    threadgroup half4 *sa4) {
+    if (wtype == 18u) {
+        device const uchar *blk = wrow + uint64_t(k0 >> 8u) * 98ull;
+        const float d = float(*((device const half *)blk));
+        const uint ib32 = (k0 & 255u) >> 5u;
+        device const uchar *q3 = blk + 2u + 8u * ib32;
+        device const uchar *sp = blk + 66u + 4u * ib32;
+        const uint packed = uint(sp[0]) | (uint(sp[1]) << 8u) |
+            (uint(sp[2]) << 16u) | (uint(sp[3]) << 24u);
+        const float db = d * (0.5f + float(packed >> 28u)) * 0.5f;
+        device const half4 *grid4 = (device const half4 *)grid;
+        for (uint q8 = 0u; q8 < 4u; q8++) {
+            const uint sg = uint(sign_table[(packed >> (7u * q8)) & 127u]);
+            sa4[2u * q8 + 0u] = qw3_sign_xor_h4(half4(float4(grid4[uint(q3[2u * q8 + 0u])]) * db), sg);
+            sa4[2u * q8 + 1u] = qw3_sign_xor_h4(half4(float4(grid4[uint(q3[2u * q8 + 1u])]) * db), sg >> 4u);
+        }
+    } else if (wtype == 21u) {
+        device const uchar *blk = wrow + uint64_t(k0 >> 8u) * 110ull;
+        const float d = float(*((device const half *)blk));
+        const uint ib32 = (k0 & 255u) >> 5u;
+        const float dl = d * float(1u + 2u * ((uint(blk[106u + (ib32 >> 1u)]) >> (4u * (ib32 & 1u))) & 15u));
+        const uint qh = uint(blk[66u + ib32]);
+        device const uchar *qs = blk + 2u + 8u * ib32;
+        device const uchar *sb_p = blk + 74u + 4u * ib32;
+        device const uchar4 *kgrid4 = (device const uchar4 *)grid;
+        for (uint q8 = 0u; q8 < 4u; q8++) {
+            const uint idx0 = (uint(qs[2u * q8 + 0u]) | (((qh >> (2u * q8 + 0u)) & 1u) << 8u)) & 511u;
+            const uint idx1 = (uint(qs[2u * q8 + 1u]) | (((qh >> (2u * q8 + 1u)) & 1u) << 8u)) & 511u;
+            const uint sb = uint(sb_p[q8]);
+            sa4[2u * q8 + 0u] = qw3_sign_xor_h4(half4(float4(kgrid4[idx0]) * dl), sb);
+            sa4[2u * q8 + 1u] = qw3_sign_xor_h4(half4(float4(kgrid4[idx1]) * dl), sb >> 4u);
+        }
+    } else if (wtype == 23u) {
+        device const uchar *blk = wrow + uint64_t(k0 >> 8u) * 136ull;
+        const float d = float(*((device const half *)blk));
+        const ushort scales_h = *((device const ushort *)(blk + 2u));
+        device const uchar *scales_l = blk + 4u;
+        const uint ib32 = (k0 & 255u) >> 5u;
+        const uint ls = ((uint(scales_l[ib32 >> 1u]) >> (4u * (ib32 & 1u))) & 15u) |
+                        (((uint(scales_h) >> (2u * ib32)) & 3u) << 4u);
+        const float dl = d * float(int(ls) - 32);
+        device const uchar *q16 = blk + 8u + ib32 * 16u;
+        for (uint i = 0u; i < 4u; i++) {
+            const uint b0 = uint(q16[4u * i + 0u]), b1 = uint(q16[4u * i + 1u]);
+            const uint b2 = uint(q16[4u * i + 2u]), b3 = uint(q16[4u * i + 3u]);
+            sa4[i] = half4(float4(qw3_iq4nl_table[b0 & 15u], qw3_iq4nl_table[b1 & 15u],
+                                  qw3_iq4nl_table[b2 & 15u], qw3_iq4nl_table[b3 & 15u]) * dl);
+            sa4[4u + i] = half4(float4(qw3_iq4nl_table[b0 >> 4u], qw3_iq4nl_table[b1 >> 4u],
+                                       qw3_iq4nl_table[b2 >> 4u], qw3_iq4nl_table[b3 >> 4u]) * dl);
+        }
+    } else if (wtype == 22u) {
+        device const uchar *blk = wrow + uint64_t(k0 >> 8u) * 82ull;
+        const float d = qw3_f16_to_f32(ushort(blk[0]) | (ushort(blk[1]) << 8u));
+        const uint ib32 = (k0 & 255u) >> 5u;
+        const uint scb = uint(blk[74u + ib32]);
+        const float db0 = d * (0.5f + float(scb & 15u)) * 0.25f;
+        const float db1 = d * (0.5f + float(scb >> 4u)) * 0.25f;
+        const uint qh = uint(blk[66u + ib32]);
+        device const uchar *qs = blk + 2u + 4u * ib32;
+        device const uchar *s2 = qs + 32u;
+        device const ushort *grid16 = (device const ushort *)grid;
+        for (uint q8 = 0u; q8 < 4u; q8++) {
+            const float db = q8 < 2u ? db0 : db1;
+            const ushort g = grid16[uint(qs[q8]) | (((qh >> (2u * q8)) & 3u) << 8u)];
+            const uint sg = uint(s2[q8]);
+            sa4[2u * q8 + 0u] = qw3_sign_xor_h4(half4(float4(
+                qw3_iq2_grid_value(g, 0u), qw3_iq2_grid_value(g, 1u),
+                qw3_iq2_grid_value(g, 2u), qw3_iq2_grid_value(g, 3u)) * db), sg);
+            sa4[2u * q8 + 1u] = qw3_sign_xor_h4(half4(float4(
+                qw3_iq2_grid_value(g, 4u), qw3_iq2_grid_value(g, 5u),
+                qw3_iq2_grid_value(g, 6u), qw3_iq2_grid_value(g, 7u)) * db), sg >> 4u);
+        }
+    } else if (wtype == 17u) {
+        device const uchar *blk = wrow + uint64_t(k0 >> 8u) * 74ull;
+        const float d = qw3_f16_to_f32(ushort(blk[0]) | (ushort(blk[1]) << 8u));
+        const uint ib32 = (k0 & 255u) >> 5u;
+        const uint scb = uint(blk[66u + ib32]);
+        const float db0 = d * (0.5f + float(scb & 15u)) * 0.25f;
+        const float db1 = d * (0.5f + float(scb >> 4u)) * 0.25f;
+        device const uchar *qs = blk + 2u + 8u * ib32;
+        device const ushort *grid16 = (device const ushort *)grid;
+        for (uint q8 = 0u; q8 < 4u; q8++) {
+            const float db = q8 < 2u ? db0 : db1;
+            const uint q16 = uint(qs[2u * q8]) | (uint(qs[2u * q8 + 1u]) << 8u);
+            const ushort g = grid16[q16 & 511u];
+            const uint sg = uint(sign_table[q16 >> 9u]);
+            sa4[2u * q8 + 0u] = qw3_sign_xor_h4(half4(float4(
+                qw3_iq2_grid_value(g, 0u), qw3_iq2_grid_value(g, 1u),
+                qw3_iq2_grid_value(g, 2u), qw3_iq2_grid_value(g, 3u)) * db), sg);
+            sa4[2u * q8 + 1u] = qw3_sign_xor_h4(half4(float4(
+                qw3_iq2_grid_value(g, 4u), qw3_iq2_grid_value(g, 5u),
+                qw3_iq2_grid_value(g, 6u), qw3_iq2_grid_value(g, 7u)) * db), sg >> 4u);
+        }
+    } else if (wtype == 16u) {
+        device const uchar *blk = wrow + uint64_t(k0 >> 8u) * 66ull;
+        const float d = qw3_f16_to_f32(ushort(blk[0]) | (ushort(blk[1]) << 8u));
+        const uint ib32 = (k0 & 255u) >> 5u;
+        device const uchar *q = blk + 2u + ib32 * 8u;
+        const uint packed = uint(q[4]) | (uint(q[5]) << 8u) |
+            (uint(q[6]) << 16u) | (uint(q[7]) << 24u);
+        const float db = d * (0.5f + float(packed >> 28u)) * 0.25f;
+        device const ushort *grid16 = (device const ushort *)grid;
+        for (uint q8 = 0u; q8 < 4u; q8++) {
+            const ushort g = grid16[uint(q[q8])];
+            const uint sg = uint(sign_table[(packed >> (7u * q8)) & 127u]);
+            sa4[2u * q8 + 0u] = qw3_sign_xor_h4(half4(float4(
+                qw3_iq2_grid_value(g, 0u), qw3_iq2_grid_value(g, 1u),
+                qw3_iq2_grid_value(g, 2u), qw3_iq2_grid_value(g, 3u)) * db), sg);
+            sa4[2u * q8 + 1u] = qw3_sign_xor_h4(half4(float4(
+                qw3_iq2_grid_value(g, 4u), qw3_iq2_grid_value(g, 5u),
+                qw3_iq2_grid_value(g, 6u), qw3_iq2_grid_value(g, 7u)) * db), sg >> 4u);
+        }
+    } else if (wtype == 19u || wtype == 29u) {
+        const uint block_bytes = (wtype == 19u) ? 50u : 56u;
+        device const uchar *blk = wrow + uint64_t(k0 >> 8u) * uint64_t(block_bytes);
+        device const ushort *grid16 = (device const ushort *)grid;
+        for (uint s = 0u; s < 4u; s++) {
+            const uint lane = (k0 & 255u) / 8u + s;
+            const qw3_iq1_group values = qw3_unpack_iq1_group(blk, block_bytes, lane, grid16);
+            sa4[2u * s + 0u] = half4(qw3_iq1_weight(values, 0u), qw3_iq1_weight(values, 1u),
+                                     qw3_iq1_weight(values, 2u), qw3_iq1_weight(values, 3u));
+            sa4[2u * s + 1u] = half4(qw3_iq1_weight(values, 4u), qw3_iq1_weight(values, 5u),
+                                     qw3_iq1_weight(values, 6u), qw3_iq1_weight(values, 7u));
+        }
+    } else if (wtype == 12u || wtype == 13u) {
+        const bool is_q5 = (wtype == 13u);
+        const uint64_t block_bytes = is_q5 ? 176ull : 144ull;
+        device const uchar *blk = wrow + uint64_t(k0 >> 8u) * block_bytes;
+        const float d = qw3_f16_to_f32(ushort(blk[0]) | (ushort(blk[1]) << 8u));
+        const float dmin = qw3_f16_to_f32(ushort(blk[2]) | (ushort(blk[3]) << 8u));
+        device const uchar *scales = blk + 4u;
+        device const uchar *qh = blk + 16u;
+        device const uchar *ql = blk + (is_q5 ? 48u : 16u);
+        const uint g = (k0 & 255u) >> 5u;
+        uint sc, mn;
+        if (g < 4u) {
+            sc = uint(scales[g]) & 63u;
+            mn = uint(scales[g + 4u]) & 63u;
+        } else {
+            sc = (uint(scales[g + 4u]) & 15u) | ((uint(scales[g - 4u]) >> 6u) << 4u);
+            mn = (uint(scales[g + 4u]) >> 4u) | ((uint(scales[g]) >> 6u) << 4u);
+        }
+        const float dl = d * float(sc);
+        const float ml = dmin * float(mn);
+        const uint high_mask = 1u << g;
+        const bool high_nibble = (g & 1u) != 0u;
+        device const uchar *qgroup = ql + (g >> 1u) * 32u;
+        for (uint grp = 0u; grp < 8u; grp++) {
+            const uint i0 = grp * 4u;
+            const uint p0 = uint(qgroup[i0 + 0u]), p1 = uint(qgroup[i0 + 1u]);
+            const uint p2 = uint(qgroup[i0 + 2u]), p3 = uint(qgroup[i0 + 3u]);
+            uint q0 = high_nibble ? (p0 >> 4u) : (p0 & 15u);
+            uint q1 = high_nibble ? (p1 >> 4u) : (p1 & 15u);
+            uint q2 = high_nibble ? (p2 >> 4u) : (p2 & 15u);
+            uint q3 = high_nibble ? (p3 >> 4u) : (p3 & 15u);
+            if (is_q5) {
+                if (uint(qh[i0 + 0u]) & high_mask) q0 += 16u;
+                if (uint(qh[i0 + 1u]) & high_mask) q1 += 16u;
+                if (uint(qh[i0 + 2u]) & high_mask) q2 += 16u;
+                if (uint(qh[i0 + 3u]) & high_mask) q3 += 16u;
+            }
+            sa4[grp] = half4(float4(float(q0), float(q1), float(q2), float(q3)) * dl - ml);
+        }
+    } else if (wtype == 14u) {
+        device const uchar *blk = wrow + uint64_t(k0 >> 8u) * 210ull;
+        const float d = qw3_f16_to_f32(ushort(blk[208]) | (ushort(blk[209]) << 8u));
+        const uint local0 = k0 & 255u;
+        const uint half_block = local0 >> 7u;
+        const uint part = (local0 & 127u) >> 5u;
+        const uint high_shift = 2u * part;
+        const bool hi_nib = (part >= 2u);
+        device const uchar *ql = blk + half_block * 64u + (part & 1u) * 32u;
+        device const uchar *qh = blk + 128u + half_block * 32u;
+        device const char *sc = (device const char *)(blk + 192u + half_block * 8u + 2u * part);
+        const float dl0 = d * float(sc[0]);
+        const float dl1 = d * float(sc[1]);
+        for (uint g = 0u; g < 8u; g++) {
+            const float dl = (g < 4u) ? dl0 : dl1;
+            const uint l0 = g * 4u;
+            const uint p0 = uint(ql[l0 + 0u]), p1 = uint(ql[l0 + 1u]);
+            const uint p2 = uint(ql[l0 + 2u]), p3 = uint(ql[l0 + 3u]);
+            const int q0 = int((hi_nib ? (p0 >> 4u) : (p0 & 15u)) | (((uint(qh[l0 + 0u]) >> high_shift) & 3u) << 4u)) - 32;
+            const int q1 = int((hi_nib ? (p1 >> 4u) : (p1 & 15u)) | (((uint(qh[l0 + 1u]) >> high_shift) & 3u) << 4u)) - 32;
+            const int q2 = int((hi_nib ? (p2 >> 4u) : (p2 & 15u)) | (((uint(qh[l0 + 2u]) >> high_shift) & 3u) << 4u)) - 32;
+            const int q3 = int((hi_nib ? (p3 >> 4u) : (p3 & 15u)) | (((uint(qh[l0 + 3u]) >> high_shift) & 3u) << 4u)) - 32;
+            sa4[g] = half4(float4(float(q0), float(q1), float(q2), float(q3)) * dl);
+        }
+    } else if (wtype == 11u) {
+        device const uchar *blk = wrow + uint64_t(k0 >> 8u) * 110ull;
+        device const ushort *pk = (device const ushort *)(blk + 96u);
+        const uint aux0 = uint(pk[0]) | (uint(pk[1]) << 16u);
+        const uint aux1 = uint(pk[2]) | (uint(pk[3]) << 16u);
+        const uint tmp  = uint(pk[4]) | (uint(pk[5]) << 16u);
+        const uint kmask1 = 0x03030303u, kmask2 = 0x0f0f0f0fu;
+        uint aux[4];
+        aux[0] = (aux0 & kmask2) | (((tmp >> 0u) & kmask1) << 4u);
+        aux[1] = (aux1 & kmask2) | (((tmp >> 2u) & kmask1) << 4u);
+        aux[2] = ((aux0 >> 4u) & kmask2) | (((tmp >> 4u) & kmask1) << 4u);
+        aux[3] = ((aux1 >> 4u) & kmask2) | (((tmp >> 6u) & kmask1) << 4u);
+        const float d = float(*(device const half *)(blk + 108u));
+        const uint local0 = k0 & 255u;
+        const uint half_block = local0 >> 7u;
+        const uint grp = (local0 & 127u) >> 5u;
+        const uint si0 = half_block * 8u + grp * 2u;
+        const uint si1 = si0 + 1u;
+        const float dl0 = d * float(int((aux[si0 >> 2u] >> (8u * (si0 & 3u))) & 255u) - 32);
+        const float dl1 = d * float(int((aux[si1 >> 2u] >> (8u * (si1 & 3u))) & 255u) - 32);
+        const uint shift = grp * 2u;
+        const uint mask = 1u << (half_block * 4u + grp);
+        device const uchar *qs = blk + 32u + half_block * 32u;
+        for (uint g = 0u; g < 4u; g++) {
+            const uint l0 = g * 4u;
+            sa4[g] = half4(float4(
+                float(int((uint(qs[l0 + 0u]) >> shift) & 3u) - ((uint(blk[l0 + 0u]) & mask) ? 0 : 4)),
+                float(int((uint(qs[l0 + 1u]) >> shift) & 3u) - ((uint(blk[l0 + 1u]) & mask) ? 0 : 4)),
+                float(int((uint(qs[l0 + 2u]) >> shift) & 3u) - ((uint(blk[l0 + 2u]) & mask) ? 0 : 4)),
+                float(int((uint(qs[l0 + 3u]) >> shift) & 3u) - ((uint(blk[l0 + 3u]) & mask) ? 0 : 4))) * dl0);
+            const uint u0 = 16u + l0;
+            sa4[4u + g] = half4(float4(
+                float(int((uint(qs[u0 + 0u]) >> shift) & 3u) - ((uint(blk[u0 + 0u]) & mask) ? 0 : 4)),
+                float(int((uint(qs[u0 + 1u]) >> shift) & 3u) - ((uint(blk[u0 + 1u]) & mask) ? 0 : 4)),
+                float(int((uint(qs[u0 + 2u]) >> shift) & 3u) - ((uint(blk[u0 + 2u]) & mask) ? 0 : 4)),
+                float(int((uint(qs[u0 + 3u]) >> shift) & 3u) - ((uint(blk[u0 + 3u]) & mask) ? 0 : 4))) * dl1);
+        }
+    } else {
+        for (int i = 0; i < 8; i++) sa4[i] = half4(0.0f);
+    }
+}
+
+kernel void qw3_dense_ffn_gate_up_swiglu_staged128_f16(
+    constant qw3_dense_ffn_gu_args &args [[buffer(0)]],
+    device const uchar *gate_weights [[buffer(1)]],
+    device const uchar *up_weights [[buffer(2)]],
+    device const half *x [[buffer(3)]],
+    device uchar *out_raw [[buffer(4)]],
+    device const uchar *gate_grid [[buffer(5)]],
+    device const uchar *up_grid [[buffer(6)]],
+    device const uchar *sign_table [[buffer(7)]],
+    threadgroup char *shmem [[threadgroup(0)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr int NR0_H = 32;
+    constexpr int NR0 = 64;
+    constexpr int ROWS_PER_SG = 32;
+    constexpr int NK = 32;
+    constexpr int STAGE_K = 64;
+    const int r0 = int(group.y) * NR0_H;
+    const int r1 = int(group.x) * (4 * ROWS_PER_SG);
+    if (r0 >= int(args.n_out) || r1 >= int(args.n_tokens)) return;
+    const int nr0 = min(NR0_H, int(args.n_out) - r0);
+    const int token0 = r1 + int(sgitg) * ROWS_PER_SG;
+    const int sg_nr1 = clamp(int(args.n_tokens) - token0, 0, ROWS_PER_SG);
+    const bool sg_active = sg_nr1 > 0;
+
+    threadgroup half *sa = (threadgroup half *)shmem;
+    threadgroup float *sc = (threadgroup float *)shmem;
+    auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
+        sa, dextents<int32_t, 2>(STAGE_K, NR0));
+    auto tB = tensor((device half *)x,
+                     dextents<int32_t, 2>(int(args.n_in), int(args.n_tokens)),
+                     array<int, 2>({1, int(args.in_stride)}));
+    matmul2d<matmul2d_descriptor(ROWS_PER_SG, NR0, NK, false, true, true,
+        matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<1>> mm;
+    auto cGU = mm.template get_destination_cooperative_tensor<
+        decltype(tB), decltype(tA), float>();
+    for (uint16_t i = 0; i < cGU.get_capacity(); i++)
+        if (cGU.is_valid_element(i)) cGU[i] = 0.0f;
+
+    const int row_all = int(tid) >> 1;
+    const int half_k = int(tid) & 1;
+    const bool is_up = row_all >= NR0_H;
+    const int row_h = is_up ? (row_all - NR0_H) : row_all;
+    const bool valid_row = row_h < nr0;
+    device const uchar *wrow = is_up ?
+        (up_weights + uint64_t(valid_row ? (r0 + row_h) : 0) * args.up_row_bytes) :
+        (gate_weights + uint64_t(valid_row ? (r0 + row_h) : 0) * args.gate_row_bytes);
+    threadgroup half4 *sa4 = (threadgroup half4 *)(sa + row_all * STAGE_K + half_k * 32);
+
+    for (uint stage_k = 0u; stage_k < args.n_in; stage_k += uint(STAGE_K)) {
+        if (valid_row) {
+            if (is_up) {
+                qw3_dense_gu_dequant_32_sa4(qw3_dense_gu_up_type, wrow,
+                    stage_k + uint(half_k * 32), up_grid, sign_table, sa4);
+            } else {
+                qw3_dense_gu_dequant_32_sa4(qw3_dense_gu_gate_type, wrow,
+                    stage_k + uint(half_k * 32), gate_grid, sign_table, sa4);
+            }
+        } else {
+            for (int i = 0; i < 8; i++) sa4[i] = half4(0.0f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_active) {
+            auto mA0 = tA.slice(0, 0);
+            auto mB0 = tB.slice(int(stage_k), token0);
+            mm.run(mB0, mA0, cGU);
+            auto mA1 = tA.slice(32, 0);
+            auto mB1 = tB.slice(int(stage_k + 32u), token0);
+            mm.run(mB1, mA1, cGU);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const int lane = int(tid & 31u);
+    device half *out_f16 = (device half *)out_raw;
+    device float *out_f32 = (device float *)out_raw;
+    for (int w = 0; w < 4; w++) {
+        if (int(sgitg) == w && sg_active) {
+            auto tC = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(
+                sc, dextents<int32_t, 2>(NR0, ROWS_PER_SG));
+            cGU.store(tC.slice(0, 0));
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (lane < nr0) {
+                for (int j = 0; j < sg_nr1; j++) {
+                    const float ga = sc[j * NR0 + lane];
+                    const float up = sc[j * NR0 + NR0_H + lane];
+                    const float v = (ga / (1.0f + exp(-ga))) * up;
+                    const uint64_t idx = uint64_t(token0 + j) * args.n_out + uint64_t(r0 + lane);
+                    if (qw3_dense_gu_out_f16) out_f16[idx] = half(v);
+                    else out_f32[idx] = v;
+                }
+            }
+        }
+        if (w < 3) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+#endif

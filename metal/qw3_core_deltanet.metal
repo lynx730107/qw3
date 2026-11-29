@@ -930,6 +930,86 @@ inline float qw3_gdn_packed_tree4(thread const float *p) {
 #pragma clang fp reassociate(off)
     return (p[0]+p[1])+(p[2]+p[3]);
 }
+/* Precompute b and g in-place into beta_offset and alpha_offset once per (t, hv),
+ * eliminating 32x redundant exp/log across the 8 TGs x 4 simdgroups in packed8. */
+kernel void qw3_deltanet_batch_prep_gates(constant qw3_batch_gdn_args &args,
+    device float *scratch, device const float *dt_bias,
+    device const float *a, uint2 gid [[thread_position_in_grid]]) {
+    const uint hv = gid.x;
+    const uint t = gid.y;
+    if (hv >= args.v_heads || t >= args.n_tokens) return;
+    const uint64_t base = uint64_t(t) * args.stride;
+    const float beta_raw = scratch[base + args.beta_offset + hv];
+    const float b = 1.0f / (1.0f + exp(-beta_raw));
+    const float alpha_raw = scratch[base + args.alpha_offset + hv] + dt_bias[hv];
+    const float sp = alpha_raw > 20.0f ? alpha_raw :
+        (alpha_raw < -20.0f ? exp(alpha_raw) : log(1.0f + exp(alpha_raw)));
+    const float g = exp(sp * a[hv]);
+    scratch[base + args.beta_offset + hv] = b;
+    scratch[base + args.alpha_offset + hv] = g;
+}
+
+kernel void qw3_deltanet_batch_recur_packed8_precomp(constant qw3_batch_gdn_args &args,
+    device float *state, device float *scratch,
+    uint2 group [[threadgroup_position_in_grid]],
+    ushort simd_idx [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    const uint hv = group.y;
+    const uint j = group.x * 16u + uint(simd_idx) * 4u + uint(lane) / 8u;
+    const uint row_lane = uint(lane) % 8u;
+    if (hv >= args.v_heads || j >= args.head_dim) return;
+    const uint hk = hv % args.q_heads;
+    const uint qk_n = args.q_heads * args.head_dim;
+    device float *st = state + uint64_t(hv) * args.head_dim * args.head_dim;
+    const uint i0 = row_lane * 16u;
+    const float norm_scale = rsqrt(float(args.head_dim));
+    float4 sv[4];
+    #pragma unroll
+    for (uint p = 0; p < 4u; p++) {
+        uint i = i0 + p * 4u;
+        sv[p] = float4(st[(i+0u)*args.head_dim+j],st[(i+1u)*args.head_dim+j],
+                       st[(i+2u)*args.head_dim+j],st[(i+3u)*args.head_dim+j]);
+    }
+    for (uint t = 0; t < args.n_tokens; t++) {
+        uint64_t base = uint64_t(t) * args.stride;
+        device const float *qh = scratch + base + args.conv_offset + uint64_t(hk)*args.head_dim;
+        device const float *kh = qh + qk_n;
+        device const float *vh = scratch + base + args.conv_offset + 2u*qk_n + uint64_t(hv)*args.head_dim;
+        const float b = scratch[base + args.beta_offset + hv];
+        const float g = scratch[base + args.alpha_offset + hv];
+        const float vj = vh[j];
+        float4 kv[4], qv[4];
+        float part[4];
+        #pragma unroll
+        for (uint p = 0; p < 4u; p++) {
+            kv[p] = *((device const float4 *)(kh + i0 + p*4u));
+            qv[p] = *((device const float4 *)(qh + i0 + p*4u));
+            part[p] = dot(sv[p], kv[p]);
+        }
+        float sk = qw3_gdn_packed_tree4(part);
+        sk += simd_shuffle_xor(sk, 1);
+        sk += simd_shuffle_xor(sk, 2);
+        sk += simd_shuffle_xor(sk, 4);
+        float d = b * (vj - sk*g);
+        #pragma unroll
+        for (uint p = 0; p < 4u; p++) {
+            sv[p] = sv[p]*g + kv[p]*d;
+            part[p] = dot(sv[p], qv[p]);
+        }
+        float value = qw3_gdn_packed_tree4(part);
+        value += simd_shuffle_xor(value, 1);
+        value += simd_shuffle_xor(value, 2);
+        value += simd_shuffle_xor(value, 4);
+        if (row_lane == 0) scratch[base+args.inner_offset+uint64_t(hv)*args.head_dim+j] = value*norm_scale;
+    }
+    #pragma unroll
+    for (uint p = 0; p < 4u; p++) {
+        uint i = i0 + p*4u;
+        st[(i+0u)*args.head_dim+j] = sv[p].x; st[(i+1u)*args.head_dim+j] = sv[p].y;
+        st[(i+2u)*args.head_dim+j] = sv[p].z; st[(i+3u)*args.head_dim+j] = sv[p].w;
+    }
+}
+
 kernel void qw3_deltanet_batch_recur_packed8(constant qw3_batch_gdn_args &args,
     device float *state, device float *scratch, device const float *dt_bias,
     device const float *a, uint2 group [[threadgroup_position_in_grid]],
@@ -997,3 +1077,242 @@ kernel void qw3_deltanet_batch_recur_packed8(constant qw3_batch_gdn_args &args,
         st[(i+2u)*args.head_dim+j] = sv[p].z; st[(i+3u)*args.head_dim+j] = sv[p].w;
     }
 }
+
+#ifdef QW3_METAL_HAS_TENSOR
+/* Chunkwise parallel WY recurrence (C=32, head_dim=128) in FP32 using NAX matmul2d.
+ * Grid: (4, v_heads, 1), threadsPerThreadgroup: (128, 1, 1), shmem: 28672 bytes.
+ * Each TG owns 32 columns of state S[128, 32] in threadgroup memory for the full chunk. */
+kernel void qw3_deltanet_batch_recur_wy32(constant qw3_batch_gdn_args &args,
+    device float *state, device float *scratch, device const float *dt_bias,
+    device const float *a,
+    threadgroup char *shmem [[threadgroup(0)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sgitg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    const uint hv = group.y;
+    const uint j0 = group.x * 32u;
+    if (hv >= args.v_heads || j0 >= args.head_dim) return;
+    const uint hk = hv % args.q_heads;
+    const uint qk_n = args.q_heads * args.head_dim;
+    device float *st = state + uint64_t(hv) * 16384ull;
+    const float norm_scale = rsqrt(128.0f);
+    const float dt_hv = dt_bias[hv];
+    const float a_hv = a[hv];
+
+    threadgroup float *S_sh = (threadgroup float *)shmem;              /* 128 x 32 = 16384 B */
+    threadgroup float *U_sh = (threadgroup float *)(shmem + 16384u);   /*  32 x 32 =  4096 B */
+    threadgroup float *M_sh = (threadgroup float *)(shmem + 20480u);   /*  32 x 32 =  4096 B */
+    threadgroup float *T_sh = (threadgroup float *)(shmem + 24576u);   /*  32 x 32 =  4096 B */
+    threadgroup float b_sh[32];
+    threadgroup float lg_sh[32];
+
+    /* Load S[:, j0..j0+31] into S_sh[128][32] */
+    {
+        const uint col4 = (uint(tid) & 7u) * 4u;
+        const uint row0 = uint(tid) >> 3u;
+        for (uint r = row0; r < 128u; r += 16u) {
+            *((threadgroup float4 *)(S_sh + r * 32u + col4)) =
+                *((device const float4 *)(st + r * 128u + j0 + col4));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    auto tS = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(
+        S_sh, dextents<int32_t, 2>(32, 128));
+    auto tU = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(
+        U_sh, dextents<int32_t, 2>(32, 32));
+    auto tM = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(
+        M_sh, dextents<int32_t, 2>(32, 32));
+    auto tT = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(
+        T_sh, dextents<int32_t, 2>(32, 32));
+
+    matmul2d<matmul2d_descriptor(32, 32, 32, false, false, false,
+        matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<4>> mm_nn;
+    matmul2d<matmul2d_descriptor(32, 32, 32, false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<4>> mm_nt;
+    matmul2d<matmul2d_descriptor(32, 32, 32, true, false, false,
+        matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<4>> mm_tn;
+
+    const uint load_col4 = (uint(tid) & 7u) * 4u;
+    const uint load_row0 = uint(tid) >> 3u;
+
+    for (uint t0 = 0u; t0 < args.n_tokens; t0 += 32u) {
+        const uint nc = min(32u, args.n_tokens - t0);
+
+        /* 1. Compute b[0..nc-1] and inclusive prefix sum lg[0..nc-1] */
+        if (sgitg == 0u) {
+            float bv = 0.0f, lg = 0.0f;
+            if (uint(lane) < nc) {
+                const uint64_t base = uint64_t(t0 + uint(lane)) * args.stride;
+                const float beta_raw = scratch[base + args.beta_offset + hv];
+                bv = 1.0f / (1.0f + exp(-beta_raw));
+                const float alpha_raw = scratch[base + args.alpha_offset + hv] + dt_hv;
+                const float sp = alpha_raw > 20.0f ? alpha_raw :
+                    (alpha_raw < -20.0f ? exp(alpha_raw) : log(1.0f + exp(alpha_raw)));
+                lg = sp * a_hv;
+            }
+            const float cum_lg = simd_prefix_inclusive_sum(lg);
+            b_sh[lane] = bv;
+            lg_sh[lane] = cum_lg;
+        }
+
+        /* 2. Accumulate cKS = K @ S_0 and cKK = K @ K^T over 4 tiles of 32 */
+        auto cKS = mm_nn.template get_destination_cooperative_tensor<decltype(tT), decltype(tS), float>();
+        auto cKK = mm_nt.template get_destination_cooperative_tensor<decltype(tT), decltype(tT), float>();
+        for (uint16_t i = 0; i < cKS.get_capacity(); i++)
+            if (cKS.is_valid_element(i)) cKS[i] = 0.0f;
+        for (uint16_t i = 0; i < cKK.get_capacity(); i++)
+            if (cKK.is_valid_element(i)) cKK[i] = 0.0f;
+
+        for (uint kt = 0u; kt < 128u; kt += 32u) {
+            for (uint r = load_row0; r < 32u; r += 16u) {
+                float4 kv = float4(0.0f);
+                if (r < nc) {
+                    const uint64_t base = uint64_t(t0 + r) * args.stride;
+                    device const float *kh = scratch + base + args.conv_offset +
+                                             qk_n + uint64_t(hk) * 128ull + kt;
+                    kv = *((device const float4 *)(kh + load_col4));
+                }
+                *((threadgroup float4 *)(T_sh + r * 32u + load_col4)) = kv;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            auto mS = tS.slice(0, int(kt));
+            mm_nn.run(tT, mS, cKS);
+            mm_nt.run(tT, tT, cKK);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        cKS.store(tU.slice(0, 0));
+        cKK.store(tM.slice(0, 0));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        /* 3. Form RHS in U_sh and strictly lower-triangular A in M_sh */
+        for (uint idx = uint(tid); idx < 1024u; idx += 128u) {
+            const uint r = idx >> 5u;
+            const uint c = idx & 31u;
+            if (r < nc) {
+                const uint64_t base = uint64_t(t0 + r) * args.stride;
+                const float vv = scratch[base + args.conv_offset + 2u * qk_n +
+                                         uint64_t(hv) * 128ull + j0 + c];
+                const float G_r = exp(lg_sh[r]);
+                U_sh[idx] = b_sh[r] * (vv - G_r * U_sh[idx]);
+                M_sh[idx] = (c < r) ? (b_sh[r] * exp(lg_sh[r] - lg_sh[c]) * M_sh[idx]) : 0.0f;
+            } else {
+                U_sh[idx] = 0.0f;
+                M_sh[idx] = 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        /* 4. Solve (I + A) U = RHS in-place in U_sh (32 lanes = 32 columns) */
+        if (sgitg == 0u) {
+            for (uint t = 1u; t < nc; t++) {
+                float sum = U_sh[t * 32u + uint(lane)];
+                for (uint s = 0u; s < t; s++) {
+                    sum -= M_sh[t * 32u + s] * U_sh[s * 32u + uint(lane)];
+                }
+                U_sh[t * 32u + uint(lane)] = sum;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        /* 5. Accumulate cQS = Q @ S_0, cQK = Q @ K^T, and update S_sh = G_end * S_0 + K_tilde^T @ U */
+        const float lg_end = lg_sh[nc - 1u];
+        const float G_end = exp(lg_end);
+        auto cQS = mm_nn.template get_destination_cooperative_tensor<decltype(tT), decltype(tS), float>();
+        auto cQK = mm_nt.template get_destination_cooperative_tensor<decltype(tT), decltype(tM), float>();
+        for (uint16_t i = 0; i < cQS.get_capacity(); i++)
+            if (cQS.is_valid_element(i)) cQS[i] = 0.0f;
+        for (uint16_t i = 0; i < cQK.get_capacity(); i++)
+            if (cQK.is_valid_element(i)) cQK[i] = 0.0f;
+
+        for (uint kt = 0u; kt < 128u; kt += 32u) {
+            for (uint r = load_row0; r < 32u; r += 16u) {
+                float4 qv = float4(0.0f);
+                float4 kv = float4(0.0f);
+                if (r < nc) {
+                    const uint64_t base = uint64_t(t0 + r) * args.stride;
+                    device const float *qh = scratch + base + args.conv_offset +
+                                             uint64_t(hk) * 128ull + kt;
+                    device const float *kh = qh + qk_n;
+                    qv = *((device const float4 *)(qh + load_col4));
+                    kv = *((device const float4 *)(kh + load_col4));
+                }
+                *((threadgroup float4 *)(T_sh + r * 32u + load_col4)) = qv;
+                *((threadgroup float4 *)(M_sh + r * 32u + load_col4)) = kv;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            auto mS = tS.slice(0, int(kt));
+            mm_nn.run(tT, mS, cQS);
+            mm_nt.run(tT, tM, cQK);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            /* Scale M_sh rows by exp(lg_end - lg[r]) to form K_tilde_tile */
+            for (uint idx = uint(tid); idx < 1024u; idx += 128u) {
+                const uint r = idx >> 5u;
+                M_sh[idx] = (r < nc) ? (M_sh[idx] * exp(lg_end - lg_sh[r])) : 0.0f;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            auto cUpd = mm_tn.template get_destination_cooperative_tensor<decltype(tM), decltype(tU), float>();
+            for (uint16_t i = 0; i < cUpd.get_capacity(); i++)
+                if (cUpd.is_valid_element(i)) cUpd[i] = 0.0f;
+            mm_tn.run(tM, tU, cUpd);
+            cUpd.store(tT.slice(0, 0));
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint idx = uint(tid); idx < 1024u; idx += 128u) {
+                const uint r = idx >> 5u;
+                const uint c = idx & 31u;
+                S_sh[(kt + r) * 32u + c] = G_end * S_sh[(kt + r) * 32u + c] + T_sh[idx];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        /* 6. Output = (G * (Q @ S_0) + L_QK @ U) * norm_scale */
+        cQK.store(tM.slice(0, 0));
+        cQS.store(tT.slice(0, 0));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint idx = uint(tid); idx < 1024u; idx += 128u) {
+            const uint r = idx >> 5u;
+            const uint c = idx & 31u;
+            M_sh[idx] = (r < nc && c <= r) ? (M_sh[idx] * exp(lg_sh[r] - lg_sh[c])) : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto cLU = mm_nn.template get_destination_cooperative_tensor<decltype(tM), decltype(tU), float>();
+        for (uint16_t i = 0; i < cLU.get_capacity(); i++)
+            if (cLU.is_valid_element(i)) cLU[i] = 0.0f;
+        mm_nn.run(tM, tU, cLU);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        cLU.store(tM.slice(0, 0));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint idx = uint(tid); idx < 1024u; idx += 128u) {
+            const uint r = idx >> 5u;
+            const uint c = idx & 31u;
+            if (r < nc) {
+                const float val = (exp(lg_sh[r]) * T_sh[idx] + M_sh[idx]) * norm_scale;
+                const uint64_t base = uint64_t(t0 + r) * args.stride;
+                scratch[base + args.inner_offset + uint64_t(hv) * 128ull + j0 + c] = val;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    /* Store updated S_sh back to state */
+    {
+        const uint col4 = (uint(tid) & 7u) * 4u;
+        const uint row0 = uint(tid) >> 3u;
+        for (uint r = row0; r < 128u; r += 16u) {
+            *((device float4 *)(st + r * 128u + j0 + col4)) =
+                *((threadgroup const float4 *)(S_sh + r * 32u + col4));
+        }
+    }
+}
+#endif
