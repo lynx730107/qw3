@@ -10688,7 +10688,7 @@ static int qw3_metal_session_matvec_dense_iq(
     NSUInteger threads = iq1_groups ? 32u * iq1_groups : grouped ? 256u : (iq3s_fast || iq3xxs_fast || iq2_fast) ? 64u :
         qw3_metal_matvec_threads(pipeline, n_in / 256u);
     NSUInteger groups = iq1_groups ? (n_out + iq1_groups - 1) / iq1_groups :
-        grouped ? (n_out + 15u) / 16u : iq3s_fast ? (n_out + 7u) / 8u :
+        grouped ? (n_out + 31u) / 32u : iq3s_fast ? (n_out + 7u) / 8u :
         (iq3xxs_fast || iq2_fast) ? (n_out + 3u) / 4u : n_out;
     [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
@@ -12764,7 +12764,7 @@ int qw3_metal_session_matvec_iq3_s_expert_x1_to_scratch(qw3_metal_session *s,
     [enc setBuffer:obj.scratch offset:(NSUInteger)out_offset_bytes atIndex:3];
     [enc setBuffer:kgb offset:0 atIndex:4];
     [enc setThreadgroupMemoryLength:32 * sizeof(float) atIndex:0];
-    [enc dispatchThreadgroups:MTLSizeMake(use_sg8 ? (n_out + 15u) / 16u : (n_out + 7u) / 8u, 1, 1)
+    [enc dispatchThreadgroups:MTLSizeMake(use_sg8 ? (n_out + 31u) / 32u : (n_out + 7u) / 8u, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(use_sg8 ? 256u : 64u, 1, 1)];
     qw3_metal_end_compute_encoder(cb, enc);
     id<MTLBuffer> readback = nil;
@@ -12965,19 +12965,19 @@ int qw3_metal_session_matvec_quant_inner_add_x0(
     int bind_shmem = 1;
     if (tensor_type == 21u && g_matvec_iq3_s_add_x0_pipeline) {
         pipeline = g_matvec_iq3_s_add_x0_pipeline;
-        block_bytes = 110u; threads = 256u; rows_per_tg = 16u; bind_signs = 0;
+        block_bytes = 110u; threads = 256u; rows_per_tg = 32u; bind_signs = 0;
     } else if (tensor_type == 18u && g_matvec_iq3_xxs_add_x0_sg8_pipeline) {
         pipeline = g_matvec_iq3_xxs_add_x0_sg8_pipeline;
-        block_bytes = 98u; threads = 256u; rows_per_tg = 16u; bind_signs = 1;
+        block_bytes = 98u; threads = 256u; rows_per_tg = 32u; bind_signs = 1;
     } else if (tensor_type == 22u && g_matvec_iq2_s_add_x0_sg8_pipeline) {
         pipeline = g_matvec_iq2_s_add_x0_sg8_pipeline;
-        block_bytes = 82u; threads = 256u; rows_per_tg = 16u; bind_signs = 1;
+        block_bytes = 82u; threads = 256u; rows_per_tg = 32u; bind_signs = 1;
     } else if (tensor_type == 17u && g_matvec_iq2_xs_add_x0_sg8_pipeline) {
         pipeline = g_matvec_iq2_xs_add_x0_sg8_pipeline;
-        block_bytes = 74u; threads = 256u; rows_per_tg = 16u; bind_signs = 1;
+        block_bytes = 74u; threads = 256u; rows_per_tg = 32u; bind_signs = 1;
     } else if (tensor_type == 16u && g_matvec_iq2_xxs_add_x0_sg8_pipeline) {
         pipeline = g_matvec_iq2_xxs_add_x0_sg8_pipeline;
-        block_bytes = 66u; threads = 256u; rows_per_tg = 16u; bind_signs = 1;
+        block_bytes = 66u; threads = 256u; rows_per_tg = 32u; bind_signs = 1;
     } else if ((tensor_type == 19u || tensor_type == 29u) && g_matvec_iq1_add_x0_pipeline) {
         pipeline = g_matvec_iq1_add_x0_pipeline;
         block_bytes = tensor_type == 19u ? 50u : 56u;

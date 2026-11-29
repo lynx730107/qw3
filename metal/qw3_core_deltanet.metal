@@ -249,6 +249,10 @@ kernel void qw3_deltanet_fused_gdn_cache64(constant qw3_fused_gdn_args &args,
     device const float *vh = v + uint64_t(hv) * args.head_dim;
     device const float *sin = state_in + uint64_t(hv) * state_n;
     device float *sout = state_out + uint64_t(hv) * state_n;
+    threadgroup float sh_k[128];
+    threadgroup float sh_q[128];
+    sh_k[j] = kh[j];
+    sh_q[j] = qh[j];
     if (j == 0) {
         float beta_raw = scratch[args.beta_offset + hv];
         sh[0] = 1.0f / (1.0f + exp(-beta_raw));
@@ -266,16 +270,16 @@ kernel void qw3_deltanet_fused_gdn_cache64(constant qw3_fused_gdn_args &args,
     for (uint i = 0; i < 128u; i++) {
         const float prior = sin[i * args.head_dim + j];
         if (i < CACHE_N) cached[i] = prior;
-        sk += prior * kh[i];
+        sk += prior * sh_k[i];
     }
     float d = b * (vh[j] - sk * g);
     float sum = 0.0f;
     #pragma unroll
     for (uint i = 0; i < 128u; i++) {
         uint idx = i * args.head_dim + j;
-        float sv = (i < CACHE_N ? cached[i] : sin[idx]) * g + kh[i] * d;
+        float sv = (i < CACHE_N ? cached[i] : sin[idx]) * g + sh_k[i] * d;
         sout[idx] = sv;
-        sum += sv * qh[i];
+        sum += sv * sh_q[i];
     }
     float core = sum * rsqrt(float(args.head_dim));
     float ss = simd_sum(core * core);
