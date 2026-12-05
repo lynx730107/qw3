@@ -15,15 +15,16 @@ and numerical validation.
 
 | Model | Validated GGUF | Backend & Highlights |
 | :--- | :--- | :--- |
-| **Qwen4-35B-A3B** (`qwen4exp` Hybrid DeltaNet/GQA/QSA MoE + PLE) | `Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf` (+ `00002-of-00002.gguf` 10.73 GiB CPU-only Engram/PLE) | Dynamic VRAM fit + `MTLResidencySet` + 2-layer Accelerate AMX/NEON CPU-MoE, Metal 4 NAX/MPP prefill (incl. partial-N & F32/BF16), fused HC & coalesced `cache64` sigmoid DeltaNet, Split-K/tiled QSA sparse attention (`>2051` tok), native Qwen4 chat/tool template |
+| **Qwen4-35B-A3B** (`qwen4exp` Hybrid DeltaNet/GQA/QSA MoE + PLE) | `Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf` (+ `00002-of-00002.gguf` 10.73 GiB CPU-only Engram/PLE) | Dynamic VRAM fit + `MTLResidencySet` + 2-layer Accelerate AMX/NEON CPU-MoE, Metal 4 NAX/MPP prefill (incl. partial-N & F32/BF16), fused HC & coalesced `cache64` sigmoid DeltaNet, Split-K/tiled QSA sparse attention (`>2051` tok), native Qwen4 chat/tool template (control tokens, `<tool_call>` format), q8_0 Metal KV cache |
 | **Inkling 2 Mini** (26.4B looped MoE) | `Inkling-2-Mini-UD-Q3_K_XL.gguf` | Metal 4 / NAX prefill (4-bucket direct-tensor MoE, batch 1024 default), zero-sync GPU-indexed MoE decode, FP16 KV, zero env vars |
 | **Inkling 2 Mini Vision** (`inkling2v`) | `mmproj-Inkling-2-Mini-F16.gguf` | Native Metal ViT (`metal/qw3_vision.metal`) + `ImageIO`/`CoreGraphics`, 2D RoPE, `simdgroup_matrix` FlashAttention, LRU cache |
 | **Qwen3.6 35B-A3B** (Hybrid DeltaNet/GQA MoE) | `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` | Full Metal offload, FP16 KV, ~633 tok/s warmed `pp4096` prefill |
 | **Qwen3.8 27B** (Hybrid DeltaNet/GQA dense) | `Qwen3.8-27B-UD-Q3_K_XL.gguf`, `UD-IQ3_XXS` | Full Metal offload (`--ngl 64`), partial-tile staged Metal 4 FFN/GQA prefill, packed8 DeltaNet |
 
 All measurements and tests were run on a fanless **MacBook Air M5 (24 GB
-unified memory)** up to **32,768 tokens**. Other quantizations and hardware
-configurations should be treated as unvalidated until tested.
+unified memory)** up to **32,768 tokens**. The Qwen4 agent/server scripts now default
+to **65,536-token** context with q8_0 KV cache (see Quick Start). Other quantizations
+and hardware configurations should be treated as unvalidated until tested.
 
 ## Build
 
@@ -44,15 +45,15 @@ Place both split shards (`Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf` and
 is automatically `mmap`-ed CPU-only and never wired into GPU VRAM.
 
 ```sh
-# Single-turn CLI (FP16 KV, QSA sparse attention active beyond 2,051 tokens)
+# Single-turn CLI (FP16 KV shown; add --kv-q8 to halve GQA KV RAM; QSA sparse attention beyond 2,051 tokens)
 ./qw3-cli --metal --kv-f16 -m ../../models/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf \
   --ctx 32768 --nothink -n 128 -p "Reply with OK."
 
-# Interactive coding agent (32K context, native Qwen4 reasoning effort & tool role)
+# Interactive coding agent (64K context, q8_0 KV, native Qwen4 reasoning effort & native tool calls)
 ./start-qwen4-agent.sh             # thinking on (default)
 ./start-qwen4-agent.sh --nothink   # direct replies
 
-# OpenAI-compatible HTTP server (port 8080, 32K main + 4K aux slot)
+# OpenAI-compatible HTTP server (port 8080, 64K context, q8_0 KV, no aux slot)
 ./start-qwen4-server.sh
 ```
 
@@ -89,7 +90,7 @@ is automatically `mmap`-ed CPU-only and never wired into GPU VRAM.
 directly on `qw3.h`, inheriting all Metal 4 / NAX optimizations.
 
 - **Endpoints**: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`, `POST /tokenize`, CORS `OPTIONS`, optional `--api-key KEY`.
-- **Chat & Tools**: SSE streaming (`stream: true`, `stream_options.include_usage`), `timings`, `reasoning_content` split (`reasoning_effort` / `enable_thinking`), OpenAI `tools` / `tool_calls`, `stop` sequences, client disconnect cancellation, and multi-turn KV prefix reuse.
+- **Chat & Tools**: SSE streaming (`stream: true`, `stream_options.include_usage`), `timings`, `reasoning_content` split (`reasoning_effort` / `enable_thinking`), OpenAI `tools` / `tool_calls`, `stop` sequences, client disconnect cancellation, and multi-turn KV prefix reuse. For Qwen4, chats are encoded with native control tokens: the system block carries the reasoning-effort line plus the `<tool_call>` / `<function=...>` spec, and assistant history re-renders `reasoning_content` and `tool_calls` as `<function>` / `<parameter>` blocks wrapped in `<tool_call>` tokens. Streamed Qwen4 tool calls are parsed into OpenAI `tool_calls` deltas (JSON-typed parameters) with `finish_reason="tool_calls"`; `reasoning_effort` is accepted via `chat_template_kwargs`, `thinking.type` (enabled/disabled), and the `xhigh` alias.
 - **Native Metal Vision (`--mmproj`)**: supports `inkling2v` (`F16`, `BF16`, `F32`) with native `ImageIO` decoding (PNG, JPEG, WebP, GIF, HEIC, BMP, TIFF) via `image_url` (`data:image/...;base64,...` or `file://...`). Single command buffer for all 23 ViT layers + projector (`cosine = 0.9999996` vs FP32 CPU). Encoded images are LRU-cached (8 slots) and bound to content-hashed negative sentinels in the session timeline, skipping both ViT encoding (`0 ms`) and visual prefill on follow-up turns.
 - **Memory footprint (M5 24 GB, `--ctx 32768`)**: `mmproj-F16` is zero-copy `mmap`-backed (~610 MiB); a `1280×720` image adds ~201 MiB of GPU scratch (`~1.53 GiB` total `phys_footprint` for KV + scratch, 0 swap). Bound max visual tokens with `--vision-max-tokens N` (default `4096`).
 
@@ -108,6 +109,10 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 ## Performance (Apple M5 Air, 24 GB)
 
 ### Qwen4-35B-A3B (`Qwen4-35B-A3B-UD-Q3_K_XL`, FP16 KV)
+
+> Note: these numbers were measured with FP16 KV. The shipped agent/server scripts
+> now default to `--kv-q8 --ctx 65536` (q8_0 KV halves GQA KV RAM); treat them as
+> indicative, not re-measured.
 
 Measured December 5, 2026 with default settings (auto VRAM fit: `16.49 GiB` GPU
 with `MTLResidencySet`, 2 MoE layers on CPU via Accelerate AMX + NEON, 10.73 GiB
@@ -175,6 +180,7 @@ make test-runtime-fingerprint  # Metal source/flag build fingerprint check
 make test-inkling-metal        # Inkling logits vs llama.cpp + rewind replay
 make test-inkling-window       # Inkling sliding-window ring wrap
 make test-server               # 9-part OpenAI API suite (SSE, tools, KV reuse)
+python3 tests/test_server_qwen4.py    # Qwen4 native tool-call streaming suite (tool turn + follow-up result)
 make test-server-vision        # 5-part Inkling vision suite (PNG, OCR, JPEG, KV reuse)
 make test-regression           # Core Qwen3 Metal regression suite
 ```
