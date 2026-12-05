@@ -6459,11 +6459,15 @@ static bool inkling_tokenize(const qw3_vocab *vocab, const char *text, token_vec
     return false;
 }
 
-int qw3_inkling_chat_control_id(qw3_engine *e, const char *text) {
+int qw3_token_id(qw3_engine *e, const char *text) {
     int id;
-    if (!e || !e->inkling ||
+    if (!e || !text ||
         !table_get(&e->vocab.token_to_id, text, strlen(text), &id)) return -1;
     return id;
+}
+
+int qw3_inkling_chat_control_id(qw3_engine *e, const char *text) {
+    return e && e->inkling ? qw3_token_id(e, text) : -1;
 }
 
 static bool inkling_control_token(qw3_engine *e, const char *text, token_vec *out) {

@@ -270,6 +270,7 @@ static id<MTLComputePipelineState> g_gqa_attend_n_inner_pipeline;
 static id<MTLComputePipelineState> g_gqa_attend_n_inner_heads3_pipeline;
 static id<MTLComputePipelineState> g_gqa_prefill_attend_inner_pipeline;
 static id<MTLComputePipelineState> g_gqa_prefill_write_cache_pipeline;
+static id<MTLComputePipelineState> g_gqa_prefill_write_cache_q8_pipeline;
 static id<MTLComputePipelineState> g_gqa_prefill_cached_attend_inner_pipeline;
 static id<MTLComputePipelineState> g_gqa_prefill_cached_attend_block2_pipeline;
 static id<MTLComputePipelineState> g_gqa_prefill_cached_attend_block4_pipeline;
@@ -1155,6 +1156,7 @@ static int qw3_metal_compile_kernels(void) {
         g_gqa_attend_n_inner_pipeline &&
         g_gqa_prefill_attend_inner_pipeline &&
         g_gqa_prefill_write_cache_pipeline &&
+        g_gqa_prefill_write_cache_q8_pipeline &&
         g_gqa_prefill_cached_attend_inner_pipeline &&
         g_gqa_prefill_cached_attend_block2_pipeline &&
         g_gqa_prefill_cached_attend_block4_pipeline &&
@@ -2807,6 +2809,18 @@ static int qw3_metal_compile_kernels(void) {
         [g_device newComputePipelineStateWithFunction:fn error:&error];
     if (!g_gqa_prefill_write_cache_pipeline) {
         fprintf(stderr, "qw3: Metal pipeline qw3_gqa_prefill_write_cache failed: %s\n",
+                [[error localizedDescription] UTF8String]);
+        return 0;
+    }
+    fn = [g_library newFunctionWithName:@"qw3_gqa_prefill_write_cache_q8"];
+    if (!fn) {
+        fprintf(stderr, "qw3: Metal function qw3_gqa_prefill_write_cache_q8 not found\n");
+        return 0;
+    }
+    g_gqa_prefill_write_cache_q8_pipeline =
+        [g_device newComputePipelineStateWithFunction:fn error:&error];
+    if (!g_gqa_prefill_write_cache_q8_pipeline) {
+        fprintf(stderr, "qw3: Metal pipeline qw3_gqa_prefill_write_cache_q8 failed: %s\n",
                 [[error localizedDescription] UTF8String]);
         return 0;
     }
@@ -15727,12 +15741,13 @@ int qw3_metal_session_batch_gqa_write_cache_from_scratch(
     if (!qw3_metal_compile_kernels()) return 0;
 
     QW3MetalSessionObj *obj = (__bridge QW3MetalSessionObj *)s->obj;
-    if (obj.gqaKvQ8 || pos0 > obj.ctxSize ||
-        n_tokens > obj.ctxSize - pos0) {
+    if (pos0 > obj.ctxSize || n_tokens > obj.ctxSize - pos0 ||
+        (obj.gqaKvQ8 && ((head_dim % 32u) != 0u || (kv_n % 32u) != 0u))) {
         return 0;
     }
     const uint64_t scratch_bytes = (uint64_t)n_tokens * stride * sizeof(float);
-    const uint64_t cache_token_bytes =
+    const uint64_t cache_token_bytes = obj.gqaKvQ8 ?
+        (uint64_t)(kv_n / 32u) * 34ull :
         (uint64_t)kv_n * (obj.gqaKvF16 ? sizeof(uint16_t) : sizeof(float));
     const uint64_t cache_layer_bytes = (uint64_t)obj.ctxSize * cache_token_bytes;
     id<MTLBuffer> cache_k = nil;
@@ -15759,25 +15774,36 @@ int qw3_metal_session_batch_gqa_write_cache_from_scratch(
         uint32_t kv_type;
     } args = {
         n_tokens, n_kv_heads, head_dim, pos0, obj.ctxSize,
-        k_offset, v_offset, stride, obj.gqaKvF16 ? 1u : 0u
+        k_offset, v_offset, stride,
+        obj.gqaKvQ8 ? 2u : (obj.gqaKvF16 ? 1u : 0u)
     };
 
     int owned = 0;
     id<MTLCommandBuffer> cb = qw3_metal_command_buffer(&owned);
     id<MTLComputeCommandEncoder> enc = qw3_metal_compute_encoder(cb);
     if (!enc) return 0;
-    [enc setComputePipelineState:g_gqa_prefill_write_cache_pipeline];
-    [enc setBytes:&args length:sizeof(args) atIndex:0];
-    [enc setBuffer:obj.prefillScratch offset:0 atIndex:1];
-    [enc setBuffer:cache_k offset:cache_offset atIndex:2];
-    [enc setBuffer:cache_v offset:cache_offset atIndex:3];
-    [enc setBuffer:cache_k offset:cache_offset atIndex:4];
-    [enc setBuffer:cache_v offset:cache_offset atIndex:5];
-    [enc setBuffer:flash_tail ?: cache_k offset:0 atIndex:6];
-    NSUInteger threads = g_gqa_prefill_write_cache_pipeline.maxTotalThreadsPerThreadgroup;
-    if (threads > 256) threads = 256;
-    [enc dispatchThreads:MTLSizeMake((NSUInteger)n_tokens * kv_n, 1, 1)
-    threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+    if (obj.gqaKvQ8) {
+        [enc setComputePipelineState:g_gqa_prefill_write_cache_q8_pipeline];
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        [enc setBuffer:obj.prefillScratch offset:0 atIndex:1];
+        [enc setBuffer:cache_k offset:cache_offset atIndex:2];
+        [enc setBuffer:cache_v offset:cache_offset atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_tokens * (kv_n / 32u), 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    } else {
+        [enc setComputePipelineState:g_gqa_prefill_write_cache_pipeline];
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        [enc setBuffer:obj.prefillScratch offset:0 atIndex:1];
+        [enc setBuffer:cache_k offset:cache_offset atIndex:2];
+        [enc setBuffer:cache_v offset:cache_offset atIndex:3];
+        [enc setBuffer:cache_k offset:cache_offset atIndex:4];
+        [enc setBuffer:cache_v offset:cache_offset atIndex:5];
+        [enc setBuffer:flash_tail ?: cache_k offset:0 atIndex:6];
+        NSUInteger threads = g_gqa_prefill_write_cache_pipeline.maxTotalThreadsPerThreadgroup;
+        if (threads > 256) threads = 256;
+        [enc dispatchThreads:MTLSizeMake((NSUInteger)n_tokens * kv_n, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+    }
     qw3_metal_end_compute_encoder(cb, enc);
 
     if (!qw3_metal_finish_command_buffer(cb, owned, "operation")) return 0;
@@ -16064,12 +16090,13 @@ int qw3_metal_session_batch_gqa_cached_attn_from_scratch(
         if (flash_status > 0) return 1;
         if (flash_status == 0) return 0;
     }
-    if (obj.gqaKvQ8 || pos0 > obj.ctxSize ||
-        n_tokens > obj.ctxSize - pos0) {
+    if (pos0 > obj.ctxSize || n_tokens > obj.ctxSize - pos0 ||
+        (obj.gqaKvQ8 && (head_dim % 32u) != 0u)) {
         return 0;
     }
     const uint64_t scratch_bytes = (uint64_t)n_tokens * stride * sizeof(float);
-    const uint64_t cache_token_bytes =
+    const uint64_t cache_token_bytes = obj.gqaKvQ8 ?
+        (uint64_t)(kv_n / 32u) * 34ull :
         (uint64_t)kv_n * (obj.gqaKvF16 ? sizeof(uint16_t) : sizeof(float));
     const uint64_t cache_layer_bytes = (uint64_t)obj.ctxSize * cache_token_bytes;
     id<MTLBuffer> cache_k = nil;
@@ -16113,7 +16140,8 @@ int qw3_metal_session_batch_gqa_cached_attn_from_scratch(
         uint32_t kv_type;
     } args = {
         n_tokens, n_heads, n_kv_heads, head_dim, pos0, obj.ctxSize,
-        q_offset, gate_offset, out_offset, stride, obj.gqaKvF16 ? 1u : 0u
+        q_offset, gate_offset, out_offset, stride,
+        obj.gqaKvQ8 ? 2u : (obj.gqaKvF16 ? 1u : 0u)
     };
 
     int owned = 0;
@@ -17419,6 +17447,7 @@ void qw3_metal_cleanup(void) {
     g_gqa_attend_n_inner_heads3_pipeline = nil;
     g_gqa_prefill_attend_inner_pipeline = nil;
     g_gqa_prefill_write_cache_pipeline = nil;
+    g_gqa_prefill_write_cache_q8_pipeline = nil;
     g_gqa_prefill_cached_attend_inner_pipeline = nil;
     g_gqa_prefill_cached_attend_block2_pipeline = nil;
     g_gqa_prefill_cached_attend_block4_pipeline = nil;
@@ -20409,7 +20438,7 @@ int qw3_metal_session_q4_qsa_sparse_attend(
     if (!qw3_metal_compile_kernels()) return 0;
 
     QW3MetalSessionObj *obj = (__bridge QW3MetalSessionObj *)s->obj;
-    if (obj.gqaKvQ8) return 0; /* QSA sparse kernel supports FP32 and FP16 KV cache */
+    if (obj.gqaKvQ8 && (head_dim % 32u) != 0u) return 0;
     id<MTLBuffer> x_in = is_batch ? obj.prefillX1 : obj.x1;
     if (!x_in || !obj.q4QsaKPool) return 0;
 
@@ -20431,8 +20460,10 @@ int qw3_metal_session_q4_qsa_sparse_attend(
     if (!obj.q4QsaTmpQ || !obj.q4QsaScores || !obj.q4QsaSelBlocks) return 0;
 
     const uint32_t kv_n = n_kv_heads * head_dim;
-    const uint64_t cache_kv_bytes = obj.gqaKvF16 ?
-        (uint64_t)kv_n * sizeof(uint16_t) : (uint64_t)kv_n * sizeof(float);
+    const uint32_t kv_type = obj.gqaKvQ8 ? 2u : (obj.gqaKvF16 ? 1u : 0u);
+    const uint64_t cache_kv_bytes = obj.gqaKvQ8 ?
+        (uint64_t)(kv_n / 32u) * 34ull :
+        (obj.gqaKvF16 ? (uint64_t)kv_n * sizeof(uint16_t) : (uint64_t)kv_n * sizeof(float));
     const uint64_t cache_layer_bytes = (uint64_t)obj.ctxSize * cache_kv_bytes;
     id<MTLBuffer> cache_k = nil, cache_v = nil;
     NSUInteger cache_offset = 0;
@@ -20547,7 +20578,7 @@ int qw3_metal_session_q4_qsa_sparse_attend(
             uint32_t pos, n_heads, n_kv_heads, head_dim;
             uint32_t n_splits, kv_type, kpool, budget_blocks;
         } sp_args = { pos0, n_heads, n_kv_heads, head_dim,
-                      n_splits, obj.gqaKvF16 ? 1u : 0u, kpool, budget_blocks };
+                      n_splits, kv_type, kpool, budget_blocks };
         id<MTLComputeCommandEncoder> enc = qw3_metal_compute_encoder(cb);
         [enc setComputePipelineState:g_q4_gqa_sparse_attend_split_partial_pipeline];
         [enc setBytes:&sp_args length:sizeof(sp_args) atIndex:0];
@@ -20565,7 +20596,7 @@ int qw3_metal_session_q4_qsa_sparse_attend(
         struct {
             uint32_t n_ctx, n_heads, n_kv_heads, head_dim, n_splits, kv_type;
         } red_args = { n_sel, n_heads, n_kv_heads, head_dim,
-                       n_splits, obj.gqaKvF16 ? 1u : 0u };
+                       n_splits, kv_type };
         NSUInteger rthreads = ((NSUInteger)head_dim + 31u) & ~(NSUInteger)31u;
         if (rthreads < 32u) rthreads = 32u;
         enc = qw3_metal_compute_encoder(cb);
@@ -20583,7 +20614,7 @@ int qw3_metal_session_q4_qsa_sparse_attend(
             uint32_t kpool, budget_blocks, is_batch;
             uint32_t q_offset, gate_offset, inner_offset, stride;
         } sargs = { pos0, n_tokens, n_heads, n_kv_heads, head_dim,
-                    obj.gqaKvF16 ? 1u : 0u, kpool, budget_blocks,
+                    kv_type, kpool, budget_blocks,
                     is_batch ? 1u : 0u, q_offset, gate_offset, inner_offset, stride };
         id<MTLBuffer> q_buf = is_batch ? obj.prefillScratch : obj.gqaTokenQ;
         id<MTLBuffer> gate_buf = is_batch ? obj.prefillScratch : obj.gqaTokenGate;

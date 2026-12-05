@@ -1028,7 +1028,34 @@ static void build_inkling_tool_declare(const jval *tools, strbuf *out) {
     sb_append_c(out, ']');
 }
 
-static void build_qwen_tools_system(const jval *tools, strbuf *sys_out) {
+static const jval *find_tool_function(const jval *tools, const char *name) {
+    for (size_t i = 0; tools && tools->type == J_ARR && i < tools->len; i++) {
+        const jval *function = jobj_get(tools->items[i], "function");
+        const char *entry = jobj_str(function, "name");
+        if (entry && strcmp(entry, name) == 0) return function;
+    }
+    return NULL;
+}
+
+static bool uses_dirac_respond(const jval *tools) {
+    const jval *fn = find_tool_function(tools, "respond");
+    const jval *props = jobj_get(jobj_get(fn, "parameters"), "properties");
+    const char *text_type = jobj_str(jobj_get(props, "text"), "type");
+    const jval *ops = jobj_get(jobj_get(props, "operation"), "enum");
+    if (!text_type || strcmp(text_type, "string") || !ops || ops->type != J_ARR)
+        return false;
+    bool complete = false, progress = false, question = false;
+    for (size_t i = 0; i < ops->len; i++) {
+        const jval *op = ops->items[i];
+        if (op->type != J_STR) continue;
+        complete |= strcmp(op->str, "complete") == 0;
+        progress |= strcmp(op->str, "progress") == 0;
+        question |= strcmp(op->str, "question") == 0;
+    }
+    return complete && progress && question;
+}
+
+static void build_qwen_tools_system(const jval *tools, strbuf *sys_out, bool qwen4) {
     if (!tools || tools->type != J_ARR || tools->len == 0) return;
     if (sys_out->len > 0) sb_append(sys_out, "\n\n");
     sb_append(sys_out,
@@ -1043,6 +1070,20 @@ static void build_qwen_tools_system(const jval *tools, strbuf *sys_out) {
             sb_append_c(sys_out, '\n');
         }
     }
+    if (qwen4) {
+        sb_append(sys_out, "</tools>\n\n");
+        if (uses_dirac_respond(tools)) {
+            sb_append(sys_out,
+                "When the task is complete in Act Mode, send the complete, "
+                "self-contained answer through respond with operation complete. "
+                "Dirac displays the text argument in its final result card. "
+                "Put all requested findings, explanations, examples, and code "
+                "in that argument. If an earlier draft appears in the conversation, "
+                "carry its useful details into the card so it stands on its own.\n\n");
+        }
+        sb_append(sys_out, "If you choose to call a function, use exactly this format:\n");
+        return;
+    }
     sb_append(sys_out,
         "</tools>\n\n"
         "For each function call, return a json object with function name and arguments within "
@@ -1050,6 +1091,58 @@ static void build_qwen_tools_system(const jval *tools, strbuf *sys_out) {
         "<tool_call>\n"
         "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n"
         "</tool_call>");
+}
+
+static void append_qwen4_tool_call(qw3_engine *engine, qw3_tokens *out,
+                                  const char *name, const jval *args) {
+    strbuf markup;
+    sb_init(&markup);
+    sb_appendf(&markup, "\n<function=%s>\n", name);
+    for (size_t i = 0; args && args->type == J_OBJ && i < args->len; i++) {
+        const jval *value = args->pairs[i].val;
+        sb_appendf(&markup, "<parameter=%s>\n", args->pairs[i].key);
+        if (value->type == J_STR) sb_append_n(&markup, value->str, value->str_len);
+        else sb_append_n(&markup, value->raw, value->raw_len);
+        sb_append(&markup, "\n</parameter>\n");
+    }
+    sb_append(&markup, "</function>\n");
+    qw3_tokens_push(out, qw3_token_id(engine, "<tool_call>"));
+    qw3_tokenize_text(engine, markup.p, out);
+    qw3_tokens_push(out, qw3_token_id(engine, "</tool_call>"));
+    sb_free(&markup);
+}
+
+static bool append_qwen4_assistant(srv_state *srv, qw3_tokens *out,
+                                    const jval *message, const char *content) {
+    qw3_chat_append_assistant_prefix(srv->engine, out, QW3_THINK_ON);
+    const char *reasoning = jobj_str(message, "reasoning_content");
+    if (!reasoning) reasoning = jobj_str(message, "reasoning");
+    if (reasoning) qw3_tokenize_text(srv->engine, reasoning, out);
+    qw3_tokenize_rendered_chat(srv->engine, "</think>", out);
+    if (content) qw3_tokenize_text(srv->engine, content, out);
+
+    const jval *calls = jobj_get(message, "tool_calls");
+    for (size_t i = 0; calls && calls->type == J_ARR && i < calls->len; i++) {
+        const jval *call = calls->items[i];
+        const jval *fn = jobj_get(call, "function");
+        if (!fn) fn = call;
+        const char *name = jobj_str(fn, "name");
+        const jval *args = jobj_get(fn, "arguments");
+        jval *parsed = NULL;
+        if (args && args->type == J_STR && args->str_len) {
+            parsed = json_parse(args->str, args->str_len);
+            args = parsed;
+            if (!parsed) return false;
+        }
+        bool valid = name && *name &&
+            (!args || args->type == J_OBJ || args->type == J_NULL ||
+             (args->type == J_STR && !args->str_len));
+        if (valid) append_qwen4_tool_call(srv->engine, out, name, args);
+        jval_free(parsed);
+        if (!valid) return false;
+    }
+    qw3_chat_append_assistant_end(srv->engine, out);
+    return true;
 }
 
 /* Lookup tool name by tool_call_id from earlier assistant messages */
@@ -1590,7 +1683,7 @@ static bool encode_openai_chat_plan(srv_state *srv, const jval *messages, const 
     strbuf sys;
     sb_init(&sys);
     size_t idx = 0;
-    while (idx < messages->len) {
+    while (!is_qwen4 && idx < messages->len) {
         const jval *m = messages->items[idx];
         const char *role = jobj_str(m, "role");
         if (!role || (strcmp(role, "system") != 0 && strcmp(role, "developer") != 0)) break;
@@ -1603,20 +1696,33 @@ static bool encode_openai_chat_plan(srv_state *srv, const jval *messages, const 
         snprintf(err, errlen, "image_url input requires vision support (--mmproj), not yet loaded");
         return false;
     }
-    build_qwen_tools_system(tools, &sys);
-    if (is_qwen4 && (!sys.p || strstr(sys.p, "Reasoning effort is set to") == NULL)) {
-        strbuf q4sys;
-        sb_init(&q4sys);
-        sb_appendf(&q4sys, "Reasoning effort is set to %s.", think_mode ? "high" : "off");
-        if (sys.len > 0) {
-            sb_append(&q4sys, "\n\n");
-            sb_append_n(&q4sys, sys.p, sys.len);
+    if (is_qwen4) {
+        const char *effort = !qw3_think_mode_enabled(think_mode) ? "off" :
+            think_effort_set && think_effort < 0.5f ? "low" :
+            think_effort_set && think_effort >= 0.95f ? "xhigh" : "high";
+        const int tool_open = qw3_token_id(srv->engine, "<tool_call>");
+        const int tool_close = qw3_token_id(srv->engine, "</tool_call>");
+        if (tool_open < 0 || tool_close < 0) {
+            snprintf(err, errlen, "Qwen4 GGUF lacks tool call control tokens");
+            sb_free(&sys);
+            return false;
         }
-        sb_free(&sys);
-        sys = q4sys;
-    }
-    if (sys.len > 0) {
-        qw3_chat_append_message(srv->engine, out, "system", sys.p);
+        sb_appendf(&sys, "Reasoning effort is set to %s.", effort);
+        build_qwen_tools_system(tools, &sys, true);
+        qw3_tokenize_rendered_chat(srv->engine, "<|im_start|>system\n", out);
+        qw3_tokenize_text(srv->engine, sys.p, out);
+        if (tools && tools->type == J_ARR && tools->len) {
+            qw3_tokens_push(out, tool_open);
+            qw3_tokenize_text(srv->engine,
+                "\n<function={function-name}>\n<parameter={parameter-name}>\n"
+                "{parameter-value}\n</parameter>\n</function>\n", out);
+            qw3_tokens_push(out, tool_close);
+        }
+        qw3_chat_append_assistant_end(srv->engine, out);
+    } else {
+        build_qwen_tools_system(tools, &sys, false);
+        if (sys.len > 0)
+            qw3_chat_append_message(srv->engine, out, "system", sys.p);
     }
     sb_free(&sys);
 
@@ -1647,7 +1753,13 @@ static bool encode_openai_chat_plan(srv_state *srv, const jval *messages, const 
             }
         } else if (strcmp(role, "assistant") == 0) {
             const jval *tcs = jobj_get(m, "tool_calls");
-            if (try_splice_cached_asst(srv, out, &content, tcs)) {
+            if (is_qwen4) {
+                if (!append_qwen4_assistant(srv, out, m, content.p)) {
+                    sb_free(&content);
+                    snprintf(err, errlen, "invalid Qwen4 assistant tool call history");
+                    return false;
+                }
+            } else if (try_splice_cached_asst(srv, out, &content, tcs)) {
                 /* Exact cached session tokens spliced for 100% KV prefix reuse */
             } else {
                 if (tcs && tcs->type == J_ARR && tcs->len > 0) {
@@ -1823,6 +1935,80 @@ static void parse_qwen_tool_calls(const char *text, srv_tool_call_list *calls, s
     }
 }
 
+static const char *skip_tool_space(const char *text) {
+    while (isspace((unsigned char)*text)) text++;
+    return text;
+}
+
+static bool qwen4_tool_string_parameter(const jval *schema) {
+    const jval *type = jobj_get(schema, "type");
+    if (type && type->type == J_STR) return strcmp(type->str, "string") == 0;
+    for (size_t i = 0; type && type->type == J_ARR && i < type->len; i++) {
+        const jval *entry = type->items[i];
+        if (entry->type == J_STR && strcmp(entry->str, "null") != 0)
+            return strcmp(entry->str, "string") == 0;
+    }
+    return false;
+}
+
+/* Delimited by Qwen4 control token IDs. The inner markup is plain text. */
+static bool parse_qwen4_tool_call(const char *text, const jval *tools, srv_tool_call *call) {
+    if (!text) return false;
+    const char *p = skip_tool_space(text);
+    if (strncmp(p, "<function=", 10)) return false;
+    p += 10;
+    const char *end = strchr(p, '>');
+    if (!end || end == p || (size_t)(end - p) >= sizeof(call->name)) return false;
+    snprintf(call->name, sizeof(call->name), "%.*s", (int)(end - p), p);
+    p = skip_tool_space(end + 1);
+
+    const jval *function = find_tool_function(tools, call->name);
+    if (!function) return false;
+    const jval *properties = jobj_get(jobj_get(function, "parameters"), "properties");
+    strbuf args;
+    sb_init(&args);
+    sb_append_c(&args, '{');
+    while (!strncmp(p, "<parameter=", 11)) {
+        const char *key_start = p + 11;
+        const char *key_end = strchr(key_start, '>');
+        if (!key_end || key_end == key_start) goto invalid;
+        char *key = strndup(key_start, (size_t)(key_end - key_start));
+        if (!key) goto invalid;
+        const char *value = key_end + 1;
+        if (*value == '\r' && value[1] == '\n') value++;
+        if (*value == '\n') value++;
+        end = strstr(value, "</parameter>");
+        if (!end) {
+            free(key);
+            goto invalid;
+        }
+        const char *value_end = end;
+        if (value_end > value && value_end[-1] == '\n') {
+            value_end--;
+            if (value_end > value && value_end[-1] == '\r') value_end--;
+        }
+        if (args.len > 1) sb_append_c(&args, ',');
+        sb_append_json_str(&args, key);
+        sb_append_c(&args, ':');
+        size_t value_len = (size_t)(value_end - value);
+        jval *typed = qwen4_tool_string_parameter(jobj_get(properties, key)) ? NULL :
+            json_parse(value, value_len);
+        if (typed) sb_append_n(&args, value, value_len);
+        else sb_append_json_str_n(&args, value, value_len);
+        jval_free(typed);
+        free(key);
+        p = skip_tool_space(end + strlen("</parameter>"));
+    }
+    if (strncmp(p, "</function>", 11) || *skip_tool_space(p + 11)) goto invalid;
+    sb_append_c(&args, '}');
+    call->arguments = args.p;
+    return true;
+
+invalid:
+    sb_free(&args);
+    return false;
+}
+
 /* =========================================================================
  * SSE chunk builders
  * ========================================================================= */
@@ -1962,7 +2148,9 @@ static void parse_req_params(const srv_config *cfg, const jval *body, req_params
     p->think_mode = cfg->default_think;
     p->think_effort = cfg->default_think_effort;
     p->think_effort_set = cfg->default_think_effort_set;
-    const jval *re_val = jobj_get(body, "reasoning_effort");
+    const jval *ctk = jobj_get(body, "chat_template_kwargs");
+    const jval *re_val = jobj_get(ctk, "reasoning_effort");
+    if (!re_val) re_val = jobj_get(body, "reasoning_effort");
     if (re_val) {
         if (re_val->type == J_NUM && isfinite(re_val->num)) {
             float ef = (float)re_val->num;
@@ -1989,7 +2177,7 @@ static void parse_req_params(const srv_config *cfg, const jval *body, req_params
                 p->think_mode = QW3_THINK_HIGH;
                 p->think_effort = 0.9f;
                 p->think_effort_set = true;
-            } else if (strcmp(re, "max") == 0) {
+            } else if (strcmp(re, "max") == 0 || strcmp(re, "xhigh") == 0) {
                 p->think_mode = QW3_THINK_HIGH;
                 p->think_effort = 0.99f;
                 p->think_effort_set = true;
@@ -2008,16 +2196,19 @@ static void parse_req_params(const srv_config *cfg, const jval *body, req_params
         p->think_mode = (ef <= 0.0f) ? QW3_THINK_NONE : QW3_THINK_ON;
     }
     const jval *et = jobj_get(body, "enable_thinking");
-    if (et && et->type == J_BOOL) {
-        p->think_mode = et->b ? QW3_THINK_ON : QW3_THINK_NONE;
-        if (!et->b) {
+    const char *thinking_type = jobj_str(jobj_get(body, "thinking"), "type");
+    const bool explicit_thinking = et && et->type == J_BOOL;
+    if (explicit_thinking ||
+        (thinking_type && (!strcmp(thinking_type, "enabled") || !strcmp(thinking_type, "disabled")))) {
+        const bool enabled = explicit_thinking ? et->b : !strcmp(thinking_type, "enabled");
+        p->think_mode = enabled ? QW3_THINK_ON : QW3_THINK_NONE;
+        if (!enabled) {
             p->think_effort = 0.0f;
             p->think_effort_set = true;
         } else if (p->think_effort_set && p->think_effort <= 0.0f) {
             p->think_effort_set = false;
         }
     }
-    const jval *ctk = jobj_get(body, "chat_template_kwargs");
     if (ctk && ctk->type == J_OBJ) {
         const jval *cet = jobj_get(ctk, "enable_thinking");
         if (cet && cet->type == J_BOOL) {
@@ -2094,6 +2285,7 @@ static void handle_chat_completions(srv_state *srv, int fd, const jval *body) {
     const jval *tools = jobj_get(body, "tools");
     req_params p;
     parse_req_params(&srv->cfg, body, &p);
+    const bool qwen4 = qw3_engine_is_qwen4(srv->engine);
 
     char err[256] = {0};
     srv_prompt_plan plan;
@@ -2185,7 +2377,13 @@ static void handle_chat_completions(srv_state *srv, int fd, const jval *body) {
     sb_init(&ink_args);
 
     bool qwen_in_think = (!srv->is_inkling && qw3_think_mode_enabled(p.think_mode));
-    bool qwen_hold_tools = (!srv->is_inkling && p.has_tools);
+    bool qwen_hold_tools = (!srv->is_inkling && !qwen4 && p.has_tools);
+    int qwen4_think_close = qwen4 ? qw3_token_id(srv->engine, "</think>") : -1;
+    int qwen4_tool_open = qwen4 && p.has_tools ? qw3_token_id(srv->engine, "<tool_call>") : -1;
+    int qwen4_tool_close = qwen4 && p.has_tools ? qw3_token_id(srv->engine, "</tool_call>") : -1;
+    bool qwen4_in_tool = false;
+    strbuf qwen4_tool;
+    sb_init(&qwen4_tool);
     strbuf qwen_tag_buf;
     sb_init(&qwen_tag_buf);
 
@@ -2292,6 +2490,32 @@ static void handle_chat_completions(srv_state *srv, int fd, const jval *body) {
                     sb_append_n(&pending_content, tstr, tlen);
                 }
             }
+        } else if (qwen4) {
+            if (qwen_in_think) {
+                if (tok == qwen4_think_close) qwen_in_think = false;
+                else sb_append_n(&pending_reasoning, tstr, tlen);
+            } else if (tok == qwen4_tool_open) {
+                qwen4_in_tool = true;
+                qwen4_tool.len = 0;
+                if (qwen4_tool.p) qwen4_tool.p[0] = '\0';
+            } else if (qwen4_in_tool && tok == qwen4_tool_close) {
+                qwen4_in_tool = false;
+                int idx = tool_calls.count;
+                if (idx < QW3_SRV_MAX_TOOL_CALLS &&
+                    parse_qwen4_tool_call(qwen4_tool.p, tools, &tool_calls.calls[idx])) {
+                    srv_tool_call *call = &tool_calls.calls[idx];
+                    snprintf(call->id, sizeof(call->id), "call_%llu_%d",
+                             (unsigned long long)rseq, idx);
+                    tool_calls.count++;
+                    if (p.stream)
+                        stream_ok = sse_send_chat_delta(fd, req_id, created, srv->cfg.model_alias,
+                            NULL, NULL, 0, NULL, 0, call, idx, NULL);
+                }
+            } else if (qwen4_in_tool) {
+                sb_append_n(&qwen4_tool, tstr, tlen);
+            } else {
+                sb_append_n(&pending_content, tstr, tlen);
+            }
         } else if (tstr && tlen > 0) {
             /* Qwen3: split <think>...</think> into reasoning_content vs content */
             if (qwen_in_think) {
@@ -2381,6 +2605,8 @@ static void handle_chat_completions(srv_state *srv, int fd, const jval *body) {
     }
 
     double gen_ms = srv_now_ms() - tg0;
+    sb_free(&qwen4_tool);
+    if (qwen4 && tool_calls.count > 0) finish_reason = "tool_calls";
 
     /* Flush remaining buffered text before hashing/recording the turn */
     if (qwen_tag_buf.len > 0) {
