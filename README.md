@@ -1,8 +1,9 @@
 # qw3
 
 `qw3` is a minimalist, zero-dependency C/Objective-C inference runtime for Apple
-Silicon (Metal / Metal 4) supporting **Inkling 2 Mini** (text + native Metal
-vision), **Qwen3.6-35B-A3B** (MoE), and **Qwen3.8-27B** (dense) GGUF models.
+Silicon (Metal / Metal 4) supporting **Qwen4-35B-A3B** (`qwen4exp` hybrid MoE +
+QSA + PLE), **Inkling 2 Mini** (text + native Metal vision), **Qwen3.6-35B-A3B**
+(MoE), and **Qwen3.8-27B** (dense) GGUF models.
 
 Inspired by Salvatore Sanfilippo's DwarfStar/ds4 philosophy, `qw3` focuses on a
 small model set, direct Metal kernels, local checkpoints, native agent tooling,
@@ -14,6 +15,7 @@ and numerical validation.
 
 | Model | Validated GGUF | Backend & Highlights |
 | :--- | :--- | :--- |
+| **Qwen4-35B-A3B** (`qwen4exp` Hybrid DeltaNet/GQA/QSA MoE + PLE) | `Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf` (+ `00002-of-00002.gguf` 10.73 GiB CPU-only Engram/PLE) | Dynamic VRAM fit + `MTLResidencySet` + 2-layer Accelerate AMX/NEON CPU-MoE, Metal 4 NAX/MPP prefill (incl. partial-N & F32/BF16), fused HC & coalesced `cache64` sigmoid DeltaNet, Split-K/tiled QSA sparse attention (`>2051` tok), native Qwen4 chat/tool template |
 | **Inkling 2 Mini** (26.4B looped MoE) | `Inkling-2-Mini-UD-Q3_K_XL.gguf` | Metal 4 / NAX prefill (4-bucket direct-tensor MoE, batch 1024 default), zero-sync GPU-indexed MoE decode, FP16 KV, zero env vars |
 | **Inkling 2 Mini Vision** (`inkling2v`) | `mmproj-Inkling-2-Mini-F16.gguf` | Native Metal ViT (`metal/qw3_vision.metal`) + `ImageIO`/`CoreGraphics`, 2D RoPE, `simdgroup_matrix` FlashAttention, LRU cache |
 | **Qwen3.6 35B-A3B** (Hybrid DeltaNet/GQA MoE) | `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` | Full Metal offload, FP16 KV, ~633 tok/s warmed `pp4096` prefill |
@@ -34,6 +36,25 @@ make voice-setup # Optional local voice mode (see docs/voice.md)
 ```
 
 ## Quick Start
+
+### Qwen4-35B-A3B (`UD-Q3_K_XL`, Split GGUF + CPU-Only Engram/PLE)
+
+Place both split shards (`Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf` and
+`00002-of-00002.gguf`) in `../../models/`. Shard 2 (10.73 GiB Engram/PLE table)
+is automatically `mmap`-ed CPU-only and never wired into GPU VRAM.
+
+```sh
+# Single-turn CLI (FP16 KV, QSA sparse attention active beyond 2,051 tokens)
+./qw3-cli --metal --kv-f16 -m ../../models/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf \
+  --ctx 32768 --nothink -n 128 -p "Reply with OK."
+
+# Interactive coding agent (32K context, native Qwen4 reasoning effort & tool role)
+./start-qwen4-agent.sh             # thinking on (default)
+./start-qwen4-agent.sh --nothink   # direct replies
+
+# OpenAI-compatible HTTP server (port 8080, 32K main + 4K aux slot)
+./start-qwen4-server.sh
+```
 
 ### Inkling 2 Mini (Zero Environment Variables)
 
@@ -85,6 +106,24 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 ## Performance (Apple M5 Air, 24 GB)
+
+### Qwen4-35B-A3B (`Qwen4-35B-A3B-UD-Q3_K_XL`, FP16 KV)
+
+Measured December 5, 2026 with default settings (auto VRAM fit: `16.49 GiB` GPU
+with `MTLResidencySet`, 2 MoE layers on CPU via Accelerate AMX + NEON, 10.73 GiB
+PLE shard CPU-only `mmap`, 0 OOM, 0 swapouts) vs `llama.cpp` (`b12992` / `v1.1.1`):
+
+| Workload | `qw3` Metal 4 | `llama.cpp` b12992 | Delta |
+| :--- | ---: | ---: | ---: |
+| Prefill `pp512`, depth 0 (`ctx=4096`) | **707.73 tok/s** | 458.26 tok/s | **+54.4%** |
+| Decode `tg64`, depth 0 (`ctx=4096`) | **35.37 tok/s** | 31.13 tok/s | **+13.6%** |
+| Prefill `pp512`, depth 2,048 (QSA sparse) | **589.03 tok/s** | — | 2.41× vs naive QSA |
+| Decode `tg64`, depth 2,048 (QSA sparse) | **33.78 tok/s** | — | 2.19× vs naive QSA |
+| Decode `tg64`, depth 0 (`ctx=32768`, 704 MiB KV+DN) | **32.13 tok/s** | — | 0 OOM, 0 swap |
+
+End-to-end verification on M5 24 GB: 2,271-token QSA needle retrieval (`HYPERION-42`)
+at **611.1 tok/s** prefill / **29.2 tok/s** decode, and `start-qwen4-agent.sh --ctx 32768`
+tool-calling turns at **486–546 tok/s** prefill (0 swapouts).
 
 ### Inkling 2 Mini (`Inkling-2-Mini-UD-Q3_K_XL.gguf`, FP16 KV)
 
