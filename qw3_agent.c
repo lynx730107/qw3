@@ -228,6 +228,9 @@ typedef struct
     bool style_started;
     bool in_think;
     bool in_code;
+    bool emitted_in_think;
+    bool last_was_newline;
+    bool need_post_think_nl;
     char pending[32];
     size_t pending_len;
     char utf8_pending[4];
@@ -1533,7 +1536,8 @@ static int store_write_checkpoint_path(agent_state *a, const char *path,
 {
     if (!a || !a->session || !path || !tokens ||
         a->cfg.backend != QW3_BACKEND_METAL ||
-        qw3_engine_is_inkling(a->engine))
+        qw3_engine_is_inkling(a->engine) ||
+        qw3_engine_is_qwen4(a->engine))
     {
         return 1;
     }
@@ -6265,6 +6269,10 @@ static bool execute_native_tools_append(agent_state *a,
             snprintf(tool_role, sizeof(tool_role), "tool:%s", call->name);
             role = tool_role;
         }
+        else if (qw3_engine_is_qwen4(a->engine))
+        {
+            role = "tool";
+        }
         char *out = execute_one_tool(a, call);
         agent_trace_tool_result(a, call->name, out);
         if (!tool_result_is_guard_rejection(out))
@@ -6427,8 +6435,22 @@ static void agent_renderer_init(agent_renderer *r, agent_output_fn write,
     r->in_think = initial_think;
 }
 
+static void agent_renderer_prepare_output(agent_renderer *r, char first_byte)
+{
+    if (!r || !r->need_post_think_nl)
+        return;
+    r->need_post_think_nl = false;
+    if (first_byte != '\n' && first_byte != '\r')
+    {
+        agent_renderer_ensure_style(r);
+        agent_renderer_raw(r, "\n", 1);
+        r->last_was_newline = true;
+    }
+}
+
 static void agent_renderer_emit_byte(agent_renderer *r, char c)
 {
+    agent_renderer_prepare_output(r, c);
     if (c == '`')
     {
         r->in_code = !r->in_code;
@@ -6437,6 +6459,9 @@ static void agent_renderer_emit_byte(agent_renderer *r, char c)
     }
     agent_renderer_ensure_style(r);
     agent_renderer_raw(r, &c, 1);
+    if (r->in_think)
+        r->emitted_in_think = true;
+    r->last_was_newline = (c == '\n');
 }
 
 static void agent_renderer_emit_utf8_byte(agent_renderer *r, char c)
@@ -6450,15 +6475,23 @@ static void agent_renderer_emit_utf8_byte(agent_renderer *r, char c)
             r->utf8_pending[r->utf8_pending_len++] = c;
             if (r->utf8_pending_len == r->utf8_pending_need)
             {
+                agent_renderer_prepare_output(r, r->utf8_pending[0]);
                 agent_renderer_ensure_style(r);
                 agent_renderer_raw(r, r->utf8_pending, r->utf8_pending_len);
+                if (r->in_think)
+                    r->emitted_in_think = true;
+                r->last_was_newline = false;
                 r->utf8_pending_len = 0;
                 r->utf8_pending_need = 0;
             }
             return;
         }
+        agent_renderer_prepare_output(r, r->utf8_pending[0]);
         agent_renderer_ensure_style(r);
         agent_renderer_raw(r, r->utf8_pending, r->utf8_pending_len);
+        if (r->in_think)
+            r->emitted_in_think = true;
+        r->last_was_newline = false;
         r->utf8_pending_len = 0;
         r->utf8_pending_need = 0;
     }
@@ -6512,12 +6545,18 @@ static void agent_renderer_feed(agent_renderer *r, const char *s, size_t n)
             {
                 r->pending_len = 0;
                 r->in_think = true;
+                r->emitted_in_think = false;
+                r->need_post_think_nl = false;
                 agent_renderer_apply(r);
             }
             else if (!strcmp(r->pending, think_end))
             {
                 r->pending_len = 0;
+                if (r->in_think && r->emitted_in_think && !r->last_was_newline)
+                    r->need_post_think_nl = true;
                 r->in_think = false;
+                r->in_code = false;
+                r->emitted_in_think = false;
                 agent_renderer_apply(r);
             }
             else if (agent_prefix_match(r->pending, r->pending_len, think_begin) ||
@@ -6658,6 +6697,43 @@ static int agent_renderer_color_selftest(void)
         if (!ok)
             return show ? 6 : 5;
     }
+
+    sb_init(&out);
+    agent_renderer_init(&renderer, agent_renderer_selftest_write, &out,
+                        true, true);
+    agent_renderer_feed(&renderer, "thinking</think>answer", 22);
+    agent_renderer_finish(&renderer);
+    if (!out.p || strcmp(out.p, AGENT_COLOR_DIM "thinking" AGENT_COLOR_RESET "\nanswer") != 0)
+    {
+        sb_free(&out);
+        return 7;
+    }
+    sb_free(&out);
+
+    sb_init(&out);
+    agent_renderer_init(&renderer, agent_renderer_selftest_write, &out,
+                        true, true);
+    agent_renderer_feed(&renderer, "thinking</think>\nanswer", 23);
+    agent_renderer_finish(&renderer);
+    if (!out.p || strcmp(out.p, AGENT_COLOR_DIM "thinking" AGENT_COLOR_RESET "\nanswer") != 0)
+    {
+        sb_free(&out);
+        return 8;
+    }
+    sb_free(&out);
+
+    sb_init(&out);
+    agent_renderer_init(&renderer, agent_renderer_selftest_write, &out,
+                        true, true);
+    agent_renderer_feed(&renderer, "</think>answer", 14);
+    agent_renderer_finish(&renderer);
+    if (!out.p || strcmp(out.p, AGENT_COLOR_RESET "answer") != 0)
+    {
+        sb_free(&out);
+        return 9;
+    }
+    sb_free(&out);
+
     return 0;
 }
 
@@ -7760,9 +7836,10 @@ static int agent_rendered_message_tokens(agent_state *a, const char *text)
 static char *agent_context_tool_response(agent_state *a, const char *tool_name,
                                          const char *value)
 {
-    const bool inkling = qw3_engine_is_inkling(a->engine);
+    const bool raw_tool_role = qw3_engine_is_inkling(a->engine) ||
+                               qw3_engine_is_qwen4(a->engine);
     const char *body = value ? value : "";
-    char *response = inkling ? agent_strdup(body) :
+    char *response = raw_tool_role ? agent_strdup(body) :
         native_tool_response_text(tool_name, body);
     int limit = agent_tool_result_token_limit(a);
     if (!limit || !response)
@@ -7809,7 +7886,7 @@ static char *agent_context_tool_response(agent_state *a, const char *tool_name,
         }
         sb_append(&excerpt, " ...]\n");
         sb_append_n(&excerpt, body + tail_start, bytes - tail_start);
-        response = inkling ? agent_strdup(excerpt.p) :
+        response = raw_tool_role ? agent_strdup(excerpt.p) :
             native_tool_response_text(tool_name, excerpt.p);
         sb_free(&excerpt);
         if (!response)
@@ -10086,24 +10163,55 @@ static int agent_validate_model_config(const agent_config *cfg,
                 n_layers);
         return -1;
     }
-    if (qw3_engine_is_dense(engine))
+    if (qw3_engine_is_dense(engine) || qw3_engine_is_qwen4(engine))
     {
+        const char *kind = qw3_engine_is_qwen4(engine) ? "Qwen4-Exp" : "dense";
         if (ngl != n_layers)
         {
             fprintf(stderr,
-                    "agent: dense Metal requires full %d-layer offload; use --ngl %d or --cpu\n",
-                    n_layers, n_layers);
+                    "agent: %s Metal requires full %d-layer offload; use --ngl %d or --cpu\n",
+                    kind, n_layers, n_layers);
             return -1;
         }
         const char *q8 = getenv("QW3_METAL_KV_Q8_0");
         if (q8 && strcmp(q8, "0") != 0)
         {
             fprintf(stderr,
-                    "agent: dense Metal Q8 KV is not validated; use --kv-f16 or --kv-f32\n");
+                    "agent: %s Metal Q8 KV is not validated; use --kv-f16 or --kv-f32\n",
+                    kind);
             return -1;
         }
     }
     return 0;
+}
+
+static const char *qwen4_reasoning_effort_name(const agent_config *cfg)
+{
+    if (!cfg || !qw3_think_mode_enabled(cfg->think_mode))
+        return "off";
+    if (cfg->inkling_think_effort_set)
+    {
+        if (cfg->inkling_think_effort <= 0.0f) return "off";
+        if (cfg->inkling_think_effort < 0.35f) return "low";
+        if (cfg->inkling_think_effort >= 0.85f) return "xhigh";
+        return "high";
+    }
+    return cfg->think_mode == QW3_THINK_HIGH ? "xhigh" : "high";
+}
+
+static char *agent_build_qwen4_system_prompt(const agent_config *cfg)
+{
+    char *base = build_system_prompt(cfg->user_system, cfg->tools_enabled,
+                                     cfg->compact_tools, cfg->read_only);
+    if (!base)
+        return NULL;
+    strbuf sb;
+    sb_init(&sb);
+    sb_printf(&sb, "Reasoning effort is set to %s.\n\n",
+              qwen4_reasoning_effort_name(cfg));
+    sb_append(&sb, base);
+    free(base);
+    return sb.p;
 }
 
 static void agent_build_inkling_preamble(agent_state *a, qw3_tokens *tokens)
@@ -10124,6 +10232,44 @@ static void agent_build_inkling_preamble(agent_state *a, qw3_tokens *tokens)
 
 static bool agent_refresh_inkling_preamble(agent_state *a)
 {
+    if (qw3_engine_is_qwen4(a->engine))
+    {
+        if (a->messages.len == 0 || a->messages.items[0].kind != AGENT_MESSAGE_SYSTEM)
+            return true;
+        char *sys = agent_build_qwen4_system_prompt(&a->cfg);
+        if (!sys)
+            return false;
+        agent_message *system = &a->messages.items[0];
+        const int old_end = system->token_end;
+        qw3_tokens next = {0};
+        qw3_chat_append_message(a->engine, &next, "system", sys);
+        const int shift = next.len - old_end;
+        if (!shift && agent_transcript_has_prefix(a, &next))
+        {
+            qw3_tokens_free(&next);
+            free(sys);
+            return true;
+        }
+        if (a->transcript.len + shift >= a->cfg.ctx_size)
+        {
+            qw3_tokens_free(&next);
+            free(sys);
+            return false;
+        }
+        agent_tokens_append_range(&next, &a->transcript, old_end, a->transcript.len);
+        qw3_tokens_free(&a->transcript);
+        a->transcript = next;
+        free(a->cfg.system_prompt);
+        a->cfg.system_prompt = sys;
+        system->token_end += shift;
+        agent_set_owned(&system->content, a->cfg.system_prompt);
+        for (int i = 1; i < a->messages.len; i++)
+        {
+            a->messages.items[i].token_start += shift;
+            a->messages.items[i].token_end += shift;
+        }
+        return true;
+    }
     if (!qw3_engine_is_inkling(a->engine))
         return true;
     if (a->messages.len == 0 || a->messages.items[0].kind != AGENT_MESSAGE_SYSTEM)
@@ -12727,6 +12873,20 @@ int main(int argc, char **argv)
         {
             char *system = build_system_prompt(a.cfg.user_system, false,
                                                a.cfg.compact_tools, a.cfg.read_only);
+            if (!system)
+            {
+                qw3_engine_close(a.engine);
+                agent_trace_close(&a);
+                free_config(&a.cfg);
+                return 1;
+            }
+            free(a.cfg.system_prompt);
+            a.cfg.system_prompt = system;
+            a.cfg.prefix_cache = false;
+        }
+        else if (qw3_engine_is_qwen4(a.engine))
+        {
+            char *system = agent_build_qwen4_system_prompt(&a.cfg);
             if (!system)
             {
                 qw3_engine_close(a.engine);

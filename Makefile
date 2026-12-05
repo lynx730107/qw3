@@ -9,6 +9,7 @@ UNAME_S := $(shell uname -s)
 METAL_SRCS := $(wildcard metal/*.metal)
 
 ifeq ($(UNAME_S),Darwin)
+LDLIBS += -framework Accelerate
 METAL_LDLIBS := $(LDLIBS) -framework Foundation -framework Metal
 endif
 

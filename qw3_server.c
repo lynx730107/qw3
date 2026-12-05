@@ -1585,7 +1585,8 @@ static bool encode_openai_chat_plan(srv_state *srv, const jval *messages, const 
         return srv_plan_flush_text(plan, text_start);
     }
 
-    /* Qwen3 ChatML encoding */
+    /* Qwen3 / Qwen4 ChatML encoding */
+    const bool is_qwen4 = qw3_engine_is_qwen4(srv->engine);
     strbuf sys;
     sb_init(&sys);
     size_t idx = 0;
@@ -1603,6 +1604,17 @@ static bool encode_openai_chat_plan(srv_state *srv, const jval *messages, const 
         return false;
     }
     build_qwen_tools_system(tools, &sys);
+    if (is_qwen4 && (!sys.p || strstr(sys.p, "Reasoning effort is set to") == NULL)) {
+        strbuf q4sys;
+        sb_init(&q4sys);
+        sb_appendf(&q4sys, "Reasoning effort is set to %s.", think_mode ? "high" : "off");
+        if (sys.len > 0) {
+            sb_append(&q4sys, "\n\n");
+            sb_append_n(&q4sys, sys.p, sys.len);
+        }
+        sb_free(&sys);
+        sys = q4sys;
+    }
     if (sys.len > 0) {
         qw3_chat_append_message(srv->engine, out, "system", sys.p);
     }
@@ -1622,13 +1634,17 @@ static bool encode_openai_chat_plan(srv_state *srv, const jval *messages, const 
             return false;
         }
         if (strcmp(role, "tool") == 0) {
-            strbuf wrapped;
-            sb_init(&wrapped);
-            sb_append(&wrapped, "<tool_response>\n");
-            if (content.len > 0) sb_append_n(&wrapped, content.p, content.len);
-            sb_append(&wrapped, "\n</tool_response>");
-            qw3_chat_append_message(srv->engine, out, "user", wrapped.p);
-            sb_free(&wrapped);
+            if (is_qwen4) {
+                qw3_chat_append_message(srv->engine, out, "tool", content.p ? content.p : "");
+            } else {
+                strbuf wrapped;
+                sb_init(&wrapped);
+                sb_append(&wrapped, "<tool_response>\n");
+                if (content.len > 0) sb_append_n(&wrapped, content.p, content.len);
+                sb_append(&wrapped, "\n</tool_response>");
+                qw3_chat_append_message(srv->engine, out, "user", wrapped.p);
+                sb_free(&wrapped);
+            }
         } else if (strcmp(role, "assistant") == 0) {
             const jval *tcs = jobj_get(m, "tool_calls");
             if (try_splice_cached_asst(srv, out, &content, tcs)) {

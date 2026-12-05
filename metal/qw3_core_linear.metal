@@ -184,6 +184,7 @@ kernel void qw3_matmul_q8_0_nax_direct_rhs(constant qw3_matmul_q8_0_mm_args &arg
     const int N = int(args.n_tokens);
     const int r0 = int(group.y) * NR0;
     const int r1 = int(group.x) * NR1;
+    if (r0 >= M || r1 >= N) return;
     threadgroup half *sa = (threadgroup half *)shmem;
     auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
         sa, dextents<int32_t, 2>(STAGE_K, NR0));
@@ -204,7 +205,7 @@ kernel void qw3_matmul_q8_0_nax_direct_rhs(constant qw3_matmul_q8_0_mm_args &arg
         (device const qw3_block_q8_0 *)(weights + uint64_t(valid_row ? (r0 + row) : 0) * uint64_t(args.row_bytes));
     threadgroup half4 *sa4 = (threadgroup half4 *)(sa + row * STAGE_K + blk_half * 32);
     for (int stage_k = 0; stage_k < K; stage_k += STAGE_K) {
-        if (valid_row) {
+        if (valid_row && (stage_k + blk_half * 32 < K)) {
             device const qw3_block_q8_0 *blk = row_ptr + (stage_k >> 5) + blk_half;
             const half dh = blk->d;
             device const packed_char4 *qp = (device const packed_char4 *)blk->qs;
@@ -224,9 +225,11 @@ kernel void qw3_matmul_q8_0_nax_direct_rhs(constant qw3_matmul_q8_0_mm_args &arg
             auto mA0 = tA.slice(0, 0);
             auto mB0 = tB.slice(stage_k, r1);
             mm.run(mB0, mA0, cT);
-            auto mA1 = tA.slice(32, 0);
-            auto mB1 = tB.slice(stage_k + 32, r1);
-            mm.run(mB1, mA1, cT);
+            if (stage_k + 32 < K) {
+                auto mA1 = tA.slice(32, 0);
+                auto mB1 = tB.slice(stage_k + 32, r1);
+                mm.run(mB1, mA1, cT);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -4643,6 +4646,286 @@ kernel void qw3_inkling_matvec_q8_0_pair(constant qw3_inkling_q8_pair_args &args
     }
 }
 
+// Qwen4 vectorized 4-lanes/block Q8_0 decode matvec (nr0=4 rows/simdgroup, zero TG barriers).
+// Ideal for wide n_out projections (attn_qkv_gate, hc_up, attn_q, ssm_out, attn_o).
+// Supports arbitrary nsg via [[simdgroups_per_threadgroup]] (recommended: 64 or 128 threads/TG).
+kernel void qw3_q4_matvec_q8_0_nr4(constant qw3_matvec_q8_0_args &args [[buffer(0)]],
+                                   device const uchar *weights [[buffer(1)]],
+                                   device const float *x [[buffer(2)]],
+                                   device float *out [[buffer(3)]],
+                                   uint group [[threadgroup_position_in_grid]],
+                                   ushort simd_idx [[simdgroup_index_in_threadgroup]],
+                                   ushort nsg [[simdgroups_per_threadgroup]],
+                                   ushort lane [[thread_index_in_simdgroup]]) {
+    const uint first_row = (group * uint(nsg) + uint(simd_idx)) * 4u;
+    if (first_row >= args.n_out) return;
+    const bool has_r1 = (first_row + 1u) < args.n_out;
+    const bool has_r2 = (first_row + 2u) < args.n_out;
+    const bool has_r3 = (first_row + 3u) < args.n_out;
+    device const uchar *wr0 = weights + uint64_t(first_row) * uint64_t(args.row_bytes);
+    device const uchar *wr1 = has_r1 ? (wr0 + args.row_bytes) : wr0;
+    device const uchar *wr2 = has_r2 ? (wr1 + args.row_bytes) : wr0;
+    device const uchar *wr3 = has_r3 ? (wr2 + args.row_bytes) : wr0;
+    const uint n_blocks = args.n_in / 32u;
+    const uint blk_lane = uint(lane) >> 2u;
+    const uint sub = uint(lane) & 3u;
+    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+    for (uint b = blk_lane; b < n_blocks; b += 8u) {
+        const uint x_off = b * 32u + sub * 8u;
+        const float4 x0 = *(device const float4 *)(x + x_off);
+        const float4 x1 = *(device const float4 *)(x + x_off + 4u);
+        const uint64_t boff = uint64_t(b) * 34ull;
+        sum0 += qw3_inkling_q8_dot8(wr0 + boff, sub, x0, x1);
+        sum1 += qw3_inkling_q8_dot8(wr1 + boff, sub, x0, x1);
+        sum2 += qw3_inkling_q8_dot8(wr2 + boff, sub, x0, x1);
+        sum3 += qw3_inkling_q8_dot8(wr3 + boff, sub, x0, x1);
+    }
+    sum0 = simd_sum(sum0);
+    sum1 = simd_sum(sum1);
+    sum2 = simd_sum(sum2);
+    sum3 = simd_sum(sum3);
+    if (lane == 0u) {
+        out[first_row] = sum0;
+        if (has_r1) out[first_row + 1u] = sum1;
+        if (has_r2) out[first_row + 2u] = sum2;
+        if (has_r3) out[first_row + 3u] = sum3;
+    }
+}
+
+// Qwen4 vectorized 4-lanes/block Q8_0 decode matvec (nr0=1 row/simdgroup, zero TG barriers).
+// Ideal for narrow n_out <= 260 projections (hc_down_inject, ssm_beta_alpha).
+// Supports arbitrary nsg via [[simdgroups_per_threadgroup]] (recommended: 64 threads/TG, or 32 for n_out <= 64).
+kernel void qw3_q4_matvec_q8_0_nr1(constant qw3_matvec_q8_0_args &args [[buffer(0)]],
+                                   device const uchar *weights [[buffer(1)]],
+                                   device const float *x [[buffer(2)]],
+                                   device float *out [[buffer(3)]],
+                                   uint group [[threadgroup_position_in_grid]],
+                                   ushort simd_idx [[simdgroup_index_in_threadgroup]],
+                                   ushort nsg [[simdgroups_per_threadgroup]],
+                                   ushort lane [[thread_index_in_simdgroup]]) {
+    const uint row = group * uint(nsg) + uint(simd_idx);
+    if (row >= args.n_out) return;
+    device const uchar *wr = weights + uint64_t(row) * uint64_t(args.row_bytes);
+    const uint n_blocks = args.n_in / 32u;
+    const uint blk_lane = uint(lane) >> 2u;
+    const uint sub = uint(lane) & 3u;
+    float sum = 0.0f;
+    for (uint b = blk_lane; b < n_blocks; b += 8u) {
+        const uint x_off = b * 32u + sub * 8u;
+        const float4 x0 = *(device const float4 *)(x + x_off);
+        const float4 x1 = *(device const float4 *)(x + x_off + 4u);
+        sum += qw3_inkling_q8_dot8(wr + uint64_t(b) * 34ull, sub, x0, x1);
+    }
+    sum = simd_sum(sum);
+    if (lane == 0u) out[row] = sum;
+}
+
+// Qwen4 vectorized 4-lanes/block shared expert gate+up+SiLU + scalar gate dot.
+// nr0=2 rows/simdgroup (4 weight rows per x load), zero TG barriers on matvec TGs.
+// Extra TG (group == pair_groups) computes float4 scalar dot into scratch[args.scalar_offset].
+kernel void qw3_q4_shared_gate_up_silu_fast(constant qw3_shared_gate_up_args &args [[buffer(0)]],
+                                            device const uchar *weights_a [[buffer(1)]],
+                                            device const uchar *weights_b [[buffer(2)]],
+                                            device const float *scalar_weights [[buffer(3)]],
+                                            device const float *x [[buffer(4)]],
+                                            device float *inner [[buffer(5)]],
+                                            device float *scratch [[buffer(6)]],
+                                            uint group [[threadgroup_position_in_grid]],
+                                            ushort simd_idx [[simdgroup_index_in_threadgroup]],
+                                            ushort nsg [[simdgroups_per_threadgroup]],
+                                            ushort lane [[thread_index_in_simdgroup]]) {
+    const uint rows_per_tg = 2u * uint(nsg);
+    const uint pair_groups = (args.n_out + rows_per_tg - 1u) / rows_per_tg;
+    if (group == pair_groups) {
+        const uint tid = uint(simd_idx) * 32u + uint(lane);
+        const uint nt = uint(nsg) * 32u;
+        const uint n4 = args.n_in >> 2u;
+        device const float4 *sw4 = (device const float4 *)scalar_weights;
+        device const float4 *x4 = (device const float4 *)x;
+        float sum = 0.0f;
+        for (uint i = tid; i < n4; i += nt) sum += dot(sw4[i], x4[i]);
+        sum = simd_sum(sum);
+        threadgroup float sh[32];
+        if (lane == 0u) sh[simd_idx] = sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd_idx == 0u) {
+            float tot = uint(lane) < uint(nsg) ? sh[lane] : 0.0f;
+            tot = simd_sum(tot);
+            if (lane == 0u) scratch[args.scalar_offset] = tot;
+        }
+        return;
+    }
+    const uint first_row = (group * uint(nsg) + uint(simd_idx)) * 2u;
+    if (first_row >= args.n_out) return;
+    const bool has_r1 = (first_row + 1u) < args.n_out;
+    device const uchar *wa0 = weights_a + uint64_t(first_row) * uint64_t(args.row_bytes);
+    device const uchar *wa1 = has_r1 ? (wa0 + args.row_bytes) : wa0;
+    device const uchar *wb0 = weights_b + uint64_t(first_row) * uint64_t(args.row_bytes);
+    device const uchar *wb1 = has_r1 ? (wb0 + args.row_bytes) : wb0;
+    const uint n_blocks = args.n_in / 32u;
+    const uint blk_lane = uint(lane) >> 2u;
+    const uint sub = uint(lane) & 3u;
+    float ga0 = 0.0f, up0 = 0.0f, ga1 = 0.0f, up1 = 0.0f;
+    for (uint b = blk_lane; b < n_blocks; b += 8u) {
+        const uint x_off = b * 32u + sub * 8u;
+        const float4 x0 = *(device const float4 *)(x + x_off);
+        const float4 x1 = *(device const float4 *)(x + x_off + 4u);
+        const uint64_t boff = uint64_t(b) * 34ull;
+        ga0 += qw3_inkling_q8_dot8(wa0 + boff, sub, x0, x1);
+        up0 += qw3_inkling_q8_dot8(wb0 + boff, sub, x0, x1);
+        ga1 += qw3_inkling_q8_dot8(wa1 + boff, sub, x0, x1);
+        up1 += qw3_inkling_q8_dot8(wb1 + boff, sub, x0, x1);
+    }
+    ga0 = simd_sum(ga0); up0 = simd_sum(up0);
+    ga1 = simd_sum(ga1); up1 = simd_sum(up1);
+    if (lane == 0u) {
+        inner[first_row] = (ga0 / (1.0f + exp(-ga0))) * up0;
+        if (has_r1) inner[first_row + 1u] = (ga1 / (1.0f + exp(-ga1))) * up1;
+    }
+}
+
+// Qwen4 vectorized 4-lanes/block shared expert down + sigmoid(scratch[scalar_offset]) * sum + x0.
+// nr0=4 rows/simdgroup, zero TG barriers. For n_in=512 (16 blocks): 2 full iters, 100% SIMD utilization.
+kernel void qw3_q4_matvec_q8_0_inner_scale_add_x0_fast(constant qw3_matvec_q8_0_scale_args &args [[buffer(0)]],
+                                                       device const uchar *weights [[buffer(1)]],
+                                                       device const float *x [[buffer(2)]],
+                                                       device const float *scratch [[buffer(3)]],
+                                                       device float *x0 [[buffer(4)]],
+                                                       uint group [[threadgroup_position_in_grid]],
+                                                       ushort simd_idx [[simdgroup_index_in_threadgroup]],
+                                                       ushort nsg [[simdgroups_per_threadgroup]],
+                                                       ushort lane [[thread_index_in_simdgroup]]) {
+    const uint first_row = (group * uint(nsg) + uint(simd_idx)) * 4u;
+    if (first_row >= args.n_out) return;
+    const bool has_r1 = (first_row + 1u) < args.n_out;
+    const bool has_r2 = (first_row + 2u) < args.n_out;
+    const bool has_r3 = (first_row + 3u) < args.n_out;
+    device const uchar *wr0 = weights + uint64_t(first_row) * uint64_t(args.row_bytes);
+    device const uchar *wr1 = has_r1 ? (wr0 + args.row_bytes) : wr0;
+    device const uchar *wr2 = has_r2 ? (wr1 + args.row_bytes) : wr0;
+    device const uchar *wr3 = has_r3 ? (wr2 + args.row_bytes) : wr0;
+    const uint n_blocks = args.n_in / 32u;
+    const uint blk_lane = uint(lane) >> 2u;
+    const uint sub = uint(lane) & 3u;
+    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+    for (uint b = blk_lane; b < n_blocks; b += 8u) {
+        const uint x_off = b * 32u + sub * 8u;
+        const float4 vx0 = *(device const float4 *)(x + x_off);
+        const float4 vx1 = *(device const float4 *)(x + x_off + 4u);
+        const uint64_t boff = uint64_t(b) * 34ull;
+        sum0 += qw3_inkling_q8_dot8(wr0 + boff, sub, vx0, vx1);
+        sum1 += qw3_inkling_q8_dot8(wr1 + boff, sub, vx0, vx1);
+        sum2 += qw3_inkling_q8_dot8(wr2 + boff, sub, vx0, vx1);
+        sum3 += qw3_inkling_q8_dot8(wr3 + boff, sub, vx0, vx1);
+    }
+    sum0 = simd_sum(sum0);
+    sum1 = simd_sum(sum1);
+    sum2 = simd_sum(sum2);
+    sum3 = simd_sum(sum3);
+    if (lane == 0u) {
+        const float raw = scratch[args.scalar_offset];
+        const float scale = 1.0f / (1.0f + exp(-raw));
+        x0[first_row] = x0[first_row] + sum0 * scale;
+        if (has_r1) x0[first_row + 1u] = x0[first_row + 1u] + sum1 * scale;
+        if (has_r2) x0[first_row + 2u] = x0[first_row + 2u] + sum2 * scale;
+        if (has_r3) x0[first_row + 3u] = x0[first_row + 3u] + sum3 * scale;
+    }
+}
+
+// Qwen4 vectorized Q6_K decode matvec: 8 lanes/block (4 blocks/iter), 64-bit ushort4 loads + float4
+// shared across nr0=2 rows/simdgroup, hoisting block scales & -32 offset outside the 8-element dot
+// (zero TG barriers). Hits ~130-133 GB/s on M5 for output.weight (2048->248320, 417 MB/tok).
+static inline float qw3_q4_q6_k_dot8(device const uchar *blk,
+                                     uint q_offset_l,
+                                     uint q_offset_h,
+                                     uint sc_base,
+                                     uint sc_shift,
+                                     float4 y0a, float4 y0b,
+                                     float4 y1a, float4 y1b,
+                                     float4 y2a, float4 y2b,
+                                     float4 y3a, float4 y3b,
+                                     float4 sy32) {
+    device const uchar *q1 = blk + q_offset_l;
+    device const uchar *q2 = q1 + 32u;
+    device const uchar *qh = blk + 128u + q_offset_h;
+    const ushort4 sc4 = *(device const ushort4 *)(blk + sc_base);
+    const float4 sv = float4(char4(uchar4(sc4 >> sc_shift)));
+    const float d = float(*(device const half *)(blk + 208u));
+    const ushort4 w1 = *(device const ushort4 *)q1;
+    const ushort4 w2 = *(device const ushort4 *)q2;
+    const ushort4 wh = *(device const ushort4 *)qh;
+    const uchar4 l1a = as_type<uchar4>(w1.xy), l1b = as_type<uchar4>(w1.zw);
+    const uchar4 l2a = as_type<uchar4>(w2.xy), l2b = as_type<uchar4>(w2.zw);
+    const uchar4 ha  = as_type<uchar4>(wh.xy), hb  = as_type<uchar4>(wh.zw);
+    const float d0 = dot(float4((l1a & uchar4(0x0Fu)) | ((ha & uchar4(0x03u)) << 4u)), y0a)
+                   + dot(float4((l1b & uchar4(0x0Fu)) | ((hb & uchar4(0x03u)) << 4u)), y0b);
+    const float d1 = dot(float4((l2a & uchar4(0x0Fu)) | ((ha & uchar4(0x0Cu)) << 2u)), y1a)
+                   + dot(float4((l2b & uchar4(0x0Fu)) | ((hb & uchar4(0x0Cu)) << 2u)), y1b);
+    const float d2 = dot(float4((l1a >> 4u)           |  (ha & uchar4(0x30u))),       y2a)
+                   + dot(float4((l1b >> 4u)           |  (hb & uchar4(0x30u))),       y2b);
+    const float d3 = dot(float4((l2a >> 4u)           | ((ha & uchar4(0xC0u)) >> 2u)), y3a)
+                   + dot(float4((l2b >> 4u)           | ((hb & uchar4(0xC0u)) >> 2u)), y3b);
+    return d * dot(sv, float4(d0, d1, d2, d3) + sy32);
+}
+
+kernel void qw3_q4_matvec_q6_k_fast(constant qw3_matvec_q8_0_args &args [[buffer(0)]],
+                                    device const uchar *weights [[buffer(1)]],
+                                    device const float *x [[buffer(2)]],
+                                    device float *out [[buffer(3)]],
+                                    uint group [[threadgroup_position_in_grid]],
+                                    ushort simd_idx [[simdgroup_index_in_threadgroup]],
+                                    ushort nsg [[simdgroups_per_threadgroup]],
+                                    ushort lane [[thread_index_in_simdgroup]]) {
+    const uint first_row = (group * uint(nsg) + uint(simd_idx)) * 2u;
+    if (first_row >= args.n_out) return;
+    const bool has_r1 = (first_row + 1u) < args.n_out;
+    device const uchar *wr0 = weights + uint64_t(first_row) * uint64_t(args.row_bytes);
+    device const uchar *wr1 = has_r1 ? (wr0 + args.row_bytes) : wr0;
+    const uint ix = uint(lane) >> 3u;
+    const uint tid = uint(lane) & 7u;
+    const uint ip = tid >> 2u;
+    const uint il = tid & 3u;
+    const uint l0 = 8u * il;
+    const uint sc_base = 192u + 8u * ip;
+    const uint sc_shift = (il >> 1u) * 8u;
+    const uint y_offset = 128u * ip + l0;
+    const uint q_offset_l = 64u * ip + l0;
+    const uint q_offset_h = 32u * ip + l0;
+    float sum0 = 0.0f, sum1 = 0.0f;
+    const uint n_blocks = args.n_in / 256u;
+    for (uint b = ix; b < n_blocks; b += 4u) {
+        device const float *yy = x + uint64_t(b) * 256ull + y_offset;
+        const float4 y0a = *(device const float4 *)(yy + 0u);
+        const float4 y0b = *(device const float4 *)(yy + 4u);
+        const float4 y1a = *(device const float4 *)(yy + 32u);
+        const float4 y1b = *(device const float4 *)(yy + 36u);
+        const float4 y2a = *(device const float4 *)(yy + 64u);
+        const float4 y2b = *(device const float4 *)(yy + 68u);
+        const float4 y3a = *(device const float4 *)(yy + 96u);
+        const float4 y3b = *(device const float4 *)(yy + 100u);
+        const float4 s0 = y0a + y0b;
+        const float4 s1 = y1a + y1b;
+        const float4 s2 = y2a + y2b;
+        const float4 s3 = y3a + y3b;
+        const float4 sy32 = -32.0f * float4(
+            (s0.x + s0.y) + (s0.z + s0.w),
+            (s1.x + s1.y) + (s1.z + s1.w),
+            (s2.x + s2.y) + (s2.z + s2.w),
+            (s3.x + s3.y) + (s3.z + s3.w));
+        const uint64_t boff = uint64_t(b) * 210ull;
+        sum0 += qw3_q4_q6_k_dot8(wr0 + boff, q_offset_l, q_offset_h, sc_base, sc_shift,
+                                 y0a, y0b, y1a, y1b, y2a, y2b, y3a, y3b, sy32);
+        sum1 += qw3_q4_q6_k_dot8(wr1 + boff, q_offset_l, q_offset_h, sc_base, sc_shift,
+                                 y0a, y0b, y1a, y1b, y2a, y2b, y3a, y3b, sy32);
+    }
+    sum0 = simd_sum(sum0);
+    sum1 = simd_sum(sum1);
+    if (lane == 0u) {
+        out[first_row] = sum0;
+        if (has_r1) out[first_row + 1u] = sum1;
+    }
+}
+
 // High-occupancy 1-row-per-threadgroup F32 matvec for small n_out (router 128, loop_down 64).
 kernel void qw3_inkling_matvec_f32_small(constant qw3_matvec_q8_0_args &args [[buffer(0)]],
                                          device const float4 *weights [[buffer(1)]],
@@ -5667,7 +5950,24 @@ kernel void qw3_matmul_float_mpp_direct(
         if (r0 + row < int(args.n_out)) {
             const uint k0 = loop_k + uint(half_k * 16);
             device const uchar *wrow = weights + uint64_t(r0 + row) * args.row_bytes;
-            if (args.type == 0u) {
+            if (k0 + 16u <= args.n_in) {
+                threadgroup half4 *sa4 = (threadgroup half4 *)(sa + row * NK + half_k * 16);
+                if (args.type == 0u) {
+                    device const float4 *wf = (device const float4 *)((device const float *)wrow + k0);
+                    sa4[0] = half4(wf[0]); sa4[1] = half4(wf[1]);
+                    sa4[2] = half4(wf[2]); sa4[3] = half4(wf[3]);
+                } else if (args.type == 30u) {
+                    device const ushort4 *wb = (device const ushort4 *)((device const ushort *)wrow + k0);
+                    sa4[0] = half4(as_type<float4>(uint4(wb[0]) << 16u));
+                    sa4[1] = half4(as_type<float4>(uint4(wb[1]) << 16u));
+                    sa4[2] = half4(as_type<float4>(uint4(wb[2]) << 16u));
+                    sa4[3] = half4(as_type<float4>(uint4(wb[3]) << 16u));
+                } else {
+                    device const half4 *wh = (device const half4 *)((device const half *)wrow + k0);
+                    sa4[0] = wh[0]; sa4[1] = wh[1];
+                    sa4[2] = wh[2]; sa4[3] = wh[3];
+                }
+            } else if (args.type == 0u) {
                 device const float *wf = (device const float *)wrow + k0;
                 for (int i = 0; i < 16; i++)
                     sa[row * NK + half_k * 16 + i] = k0 + uint(i) < args.n_in ? half(wf[i]) : half(0.0f);
@@ -5818,9 +6118,11 @@ kernel void qw3_matmul_float_mpp_small_k64(
             auto mA0 = tA.slice(0, 0);
             auto mB0 = tB.slice(int(stage_k), r1);
             mm.run(mB0, mA0, cT);
-            auto mA1 = tA.slice(32, 0);
-            auto mB1 = tB.slice(int(stage_k + 32u), r1);
-            mm.run(mB1, mA1, cT);
+            if (stage_k + 32u < args.n_in) {
+                auto mA1 = tA.slice(32, 0);
+                auto mB1 = tB.slice(int(stage_k + 32u), r1);
+                mm.run(mB1, mA1, cT);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }

@@ -99,6 +99,7 @@ int qw3_engine_layer_count(qw3_engine *e);
 int qw3_engine_embd_dim(qw3_engine *e);
 bool qw3_engine_is_dense(qw3_engine *e);
 bool qw3_engine_is_inkling(qw3_engine *e);
+bool qw3_engine_is_qwen4(qw3_engine *e);
 bool qw3_inkling_encode_prompt(qw3_engine *e, const char *system, const char *text,
                                qw3_think_mode think, qw3_tokens *out);
 bool qw3_inkling_encode_prompt_effort(qw3_engine *e, const char *system, const char *text,

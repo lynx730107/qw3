@@ -381,6 +381,9 @@ int qw3_metal_session_batch_matmul_q8_0_scratch_to_scratch(
     qw3_metal_session *s, uint64_t tensor_offset, uint32_t n_tokens,
     uint32_t n_in, uint32_t n_out, uint32_t in_offset,
     uint32_t out_offset, uint32_t stride);
+int qw3_metal_session_batch_matmul_q8_0_scratch_to_x1(
+    qw3_metal_session *s, uint64_t tensor_offset, uint32_t n_tokens,
+    uint32_t n_in, uint32_t n_out, uint32_t in_offset, uint32_t in_stride);
 int qw3_metal_session_batch_matmul_f32_x0_to_x1(qw3_metal_session *s,
                                                 uint64_t tensor_offset,
                                                 uint32_t n_tokens,
@@ -805,5 +808,107 @@ int qw3_metal_silu_mul(const float *a, const float *b, uint32_t n, float *out);
 int qw3_metal_scale(const float *x, uint32_t n, float scale, float *out);
 int qw3_metal_argmax(const float *x, uint32_t n, uint32_t *idx_out,
                      float *val_out);
+
+/* Qwen4-Exp (Hyper-Connections, PLE, sigmoid-gated DeltaNet, IQ4_XS/Q4_K MoE). */
+int qw3_metal_session_q4_prepare(qw3_metal_session *s, uint32_t n_tokens,
+                                 uint32_t n_embd, uint32_t hc, uint32_t hc_lr,
+                                 uint32_t ple_conv_hist, uint32_t prefill_stride);
+int qw3_metal_session_q4_hc_init_from_host(qw3_metal_session *s,
+                                           const float *emb_host,
+                                           uint32_t n_tokens, uint32_t n_embd,
+                                           uint32_t hc);
+int qw3_metal_session_q4_ple_layer(qw3_metal_session *s,
+                                   const float *ple_emb_host,
+                                   uint64_t key_offset, uint64_t val_offset,
+                                   uint64_t norm_key_offset,
+                                   uint64_t norm_query_offset,
+                                   uint64_t norm_conv_offset,
+                                   uint64_t conv_w_offset,
+                                   uint32_t n_tokens, uint32_t n_embd,
+                                   uint32_t hc, uint32_t conv_k,
+                                   uint32_t dilation, float eps);
+int qw3_metal_session_q4_hc_mix(qw3_metal_session *s,
+                                uint64_t norm_offset,
+                                uint64_t down_inject_offset,
+                                uint64_t down_offset,
+                                uint64_t inject_offset,
+                                uint64_t up_offset,
+                                int has_down_inject,
+                                int has_inject,
+                                uint32_t n_tokens, uint32_t n_embd,
+                                uint32_t hc, uint32_t hc_lr, float eps,
+                                int to_batch_x1);
+int qw3_metal_session_q4_hc_mix_prenormed(qw3_metal_session *s,
+                                          uint64_t down_inject_offset,
+                                          uint64_t down_offset,
+                                          uint64_t inject_offset,
+                                          uint64_t up_offset,
+                                          int has_down_inject,
+                                          int has_inject,
+                                          uint32_t n_tokens, uint32_t n_embd,
+                                          uint32_t hc, uint32_t hc_lr, float eps,
+                                          int to_batch_x1);
+int qw3_metal_session_q4_hc_combine(qw3_metal_session *s, uint32_t n_tokens,
+                                    uint32_t n_embd, uint32_t hc,
+                                    int src_kind);
+int qw3_metal_session_q4_hc_combine_norm(qw3_metal_session *s,
+                                         uint64_t norm_offset,
+                                         uint32_t n_tokens, uint32_t n_embd,
+                                         uint32_t hc, float eps, int src_kind);
+int qw3_metal_session_q4_zero_x0(qw3_metal_session *s, uint32_t n_tokens,
+                                 uint32_t n_embd, int is_batch);
+int qw3_metal_session_deltanet_tiled_gdn_sigmoid_from_scratch(
+    qw3_metal_session *s, uint64_t dt_bias_offset, uint64_t a_offset,
+    uint64_t norm_weight_offset, uint32_t z_offset, uint32_t alpha_offset,
+    uint32_t beta_offset, uint32_t layer_slot, uint32_t q_heads,
+    uint32_t v_heads, uint32_t head_dim, float eps);
+int qw3_metal_session_batch_deltanet_fused_gdn_sigmoid_from_scratch(
+    qw3_metal_session *s, uint64_t dt_bias_offset, uint64_t a_offset,
+    uint64_t norm_weight_offset, uint32_t layer_slot, uint32_t n_tokens,
+    uint32_t conv_offset, uint32_t z_offset, uint32_t alpha_offset,
+    uint32_t beta_offset, uint32_t inner_offset, uint32_t stride,
+    uint32_t q_heads, uint32_t v_heads, uint32_t head_dim, float eps);
+int qw3_metal_session_q4_sparse_moe_topk_from_router_scratch(
+    qw3_metal_session *s, uint64_t gate_offset, uint64_t up_offset,
+    uint32_t gate_type, uint64_t down_offset, uint32_t down_type,
+    uint32_t n_active, uint32_t n_embd, uint32_t n_ff);
+int qw3_metal_session_q4_batch_sparse_moe_topk_from_router_scratch(
+    qw3_metal_session *s, uint64_t gate_offset, uint64_t up_offset,
+    uint32_t gate_type, uint64_t down_offset, uint32_t down_type,
+    uint32_t n_tokens, uint32_t n_active, uint32_t n_embd, uint32_t n_ff,
+    uint32_t router_offset, uint32_t hidden_offset, uint32_t stride);
+int qw3_metal_session_q4_qsa_update_kpool(
+    qw3_metal_session *s, uint64_t k_proj_offset, uint64_t k_norm_offset,
+    uint32_t full_slot, uint32_t n_full_layers, uint32_t pos0,
+    uint32_t n_tokens, uint32_t n_embd, uint32_t kpool, uint32_t idx_dim,
+    uint32_t rope_dim, float rope_theta, float eps, int is_batch);
+int qw3_metal_session_q4_qsa_sparse_attend(
+    qw3_metal_session *s, uint64_t q_proj_offset, uint64_t q_norm_offset,
+    uint32_t full_slot, uint32_t pos0, uint32_t n_tokens, uint32_t n_embd,
+    uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
+    uint32_t kpool, uint32_t idx_qh, uint32_t idx_dim, uint32_t budget_blocks,
+    uint32_t rope_dim, float rope_theta, float eps, int is_batch,
+    uint32_t q_offset, uint32_t gate_offset, uint32_t inner_offset,
+    uint32_t stride);
+
+typedef struct {
+    uint64_t offset;
+    uint64_t size;
+} qw3_metal_map_range;
+
+uint64_t qw3_metal_recommended_working_set_bytes(void);
+int qw3_metal_set_model_map_ranges(const void *model_map, uint64_t model_size,
+                                   const qw3_metal_map_range *ranges,
+                                   uint32_t n_ranges);
+int qw3_metal_session_q4_read_moe_inputs(
+    qw3_metal_session *s, uint32_t n_tokens, uint32_t n_embd,
+    uint32_t n_active, uint32_t router_offset, uint32_t stride,
+    float *x1_out, int32_t *ids_out, float *weights_out);
+int qw3_metal_session_q4_write_moe_output(
+    qw3_metal_session *s, uint32_t n_tokens, uint32_t n_embd,
+    const float *x0_in);
+int qw3_metal_session_q4_add_moe_output(
+    qw3_metal_session *s, uint32_t n_tokens, uint32_t n_embd,
+    const float *x0_add);
 
 #endif

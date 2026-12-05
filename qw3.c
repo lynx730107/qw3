@@ -41,6 +41,9 @@
 #include <unistd.h>
 
 #ifdef __APPLE__
+#define ACCELERATE_NEW_LAPACK
+#include <Accelerate/Accelerate.h>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <unicode/uregex.h>
 #include <unicode/ustring.h>
@@ -192,6 +195,33 @@ static const qw3_model_spec qw3_spec_qwen38_dense = {
     .rope_dim = 64,
     .rope_theta = 10000000.0f,
     .expected_tensors = 866,
+};
+
+static const qw3_model_spec qw3_spec_qwen4_moe = {
+    .name = "Qwen4-35B-A3B",
+    .architecture = "qwen4exp",
+    .ffn_kind = QW3_FFN_MOE,
+    .gguf_block_count = 41,
+    .n_layer = 40,
+    .n_embd = 2048,
+    .n_vocab = 248320,
+    .n_head = 16,
+    .n_head_kv = 2,
+    .n_head_dim = 256,
+    .n_linear_qk_heads = 16,
+    .n_linear_v_heads = 32,
+    .n_linear_head_dim = 128,
+    .n_linear_conv_k = 4,
+    .n_linear_inner = 4096,
+    .n_ff_dense = 0,
+    .n_expert = 256,
+    .n_expert_used = 8,
+    .n_ff_expert = 512,
+    .n_ff_shared = 512,
+    .full_attn_interval = 4,
+    .rope_dim = 64,
+    .rope_theta = 10000000.0f,
+    .expected_tensors = 0, /* split (911+1) or merged (912) */
 };
 
 #define QW3_QK_K 256
@@ -560,6 +590,13 @@ typedef struct {
     uint8_t *map;
     uint64_t map_size;
     uint64_t tensor_data_offset;
+    /* Optional secondary split shard (CPU-only mmap, e.g. Qwen4 Engram/PLE). */
+    int ple_fd;
+    uint8_t *ple_map;
+    uint64_t ple_map_size;
+    uint64_t ple_tensor_data_offset;
+    qw3_tensor ple_embd_tensor;
+    bool has_ple_embd;
     qw3_tensor *tensors;
     uint32_t n_tensors;
     uint64_t n_kv;
@@ -568,6 +605,9 @@ typedef struct {
         qw3_str architecture;
         qw3_str tokenizer_model;
         qw3_str tokenizer_pre;
+        int64_t split_no;
+        int64_t split_count;
+        int64_t split_tensors_count;
         int64_t block_count;
         int64_t context_length;
         int64_t embedding_length;
@@ -603,6 +643,29 @@ typedef struct {
         uint32_t *token_types;
         qw3_str *merge_texts;
     } meta;
+    struct {
+        bool active;
+        int hc_count;
+        int hc_low_rank;
+        int indexer_head_count;
+        int indexer_key_length;
+        int indexer_top_k;
+        int indexer_compress_ratio;
+        int ple_layer;            /* 0-indexed layer id, or -1 */
+        int ple_ngram_size;
+        int ple_heads_per_ngram;
+        int ple_n_heads;
+        int ple_head_dim;
+        int ple_conv_kernel;
+        int64_t ple_eos_token_id;
+        int64_t ple_image_token_id;
+        uint64_t ple_multipliers[8];
+        int ple_multipliers_len;
+        uint32_t ple_head_offsets[32];
+        int ple_head_offsets_len;
+        uint32_t ple_head_vocab_sizes[32];
+        int ple_head_vocab_sizes_len;
+    } qwen4;
     struct {
         int64_t passes, core_start, core_end, gate_rank;
         int64_t vocab_padded, vocab_unpadded;
@@ -662,11 +725,42 @@ typedef struct {
     qw3_tensor *ffn_gate;           /* blk.X.ffn_gate.weight */
     qw3_tensor *ffn_up;             /* blk.X.ffn_up.weight */
     qw3_tensor *ffn_down;           /* blk.X.ffn_down.weight */
+
+    /* === Qwen4-Exp extensions (Hyper-Connections, fused DeltaNet, PLE, QSA) === */
+    qw3_tensor *hc_attn_norm;        /* blk.X.hc_attn_norm.weight [hc*embd] */
+    qw3_tensor *hc_attn_down_inject; /* blk.X.hc_attn_down_inject.weight [hc*embd, lr+hc] */
+    qw3_tensor *hc_attn_down;        /* optional unfused */
+    qw3_tensor *hc_attn_inject;      /* optional unfused */
+    qw3_tensor *hc_attn_up;          /* blk.X.hc_attn_up.weight [lr, hc*embd] */
+    qw3_tensor *hc_ffn_norm;         /* blk.X.hc_ffn_norm.weight [hc*embd] */
+    qw3_tensor *hc_ffn_down_inject;  /* blk.X.hc_ffn_down_inject.weight [hc*embd, lr+hc] */
+    qw3_tensor *hc_ffn_down;         /* optional unfused */
+    qw3_tensor *hc_ffn_inject;       /* optional unfused */
+    qw3_tensor *hc_ffn_up;           /* blk.X.hc_ffn_up.weight [lr, hc*embd] */
+
+    qw3_tensor *linear_qkv_gate;      /* blk.X.attn_qkv_gate.weight [embd, qkv+z] */
+    qw3_tensor *linear_ssm_beta_alpha;/* blk.X.ssm_beta_alpha.weight [embd, 2*v_heads] */
+
+    qw3_tensor *ple_key;             /* blk.X.ple_key.weight [embd, hc*embd] */
+    qw3_tensor *ple_value;           /* blk.X.ple_value.weight [embd, embd] */
+    qw3_tensor *ple_norm_key;        /* blk.X.ple_norm_key.weight [hc*embd] */
+    qw3_tensor *ple_norm_query;      /* blk.X.ple_norm_query.weight [hc*embd] */
+    qw3_tensor *ple_norm_conv;       /* blk.X.ple_norm_conv.weight [hc*embd] */
+    qw3_tensor *ple_conv1d;          /* blk.X.ple_conv1d.weight [k, hc*embd] */
+
+    qw3_tensor *indexer_q_proj;      /* blk.X.indexer.q_proj.weight [embd, n_h*d] */
+    qw3_tensor *indexer_k_proj;      /* blk.X.indexer.k_proj.weight [embd, d] */
+    qw3_tensor *indexer_q_norm;      /* blk.X.indexer.q_norm.weight [d] */
+    qw3_tensor *indexer_k_norm;      /* blk.X.indexer.k_norm.weight [d] */
 } qw3_layer_weights;
 
 typedef struct {
     qw3_tensor *token_embd;
     qw3_tensor *output_norm;
+    qw3_tensor *output_hc_norm;      /* Qwen4-Exp final mixer */
+    qw3_tensor *output_hc_down;
+    qw3_tensor *output_hc_up;
+    qw3_tensor *per_layer_token_embd;/* Qwen4-Exp Engram/PLE table (CPU mmap) */
     qw3_tensor *output;             /* lm_head */
     qw3_layer_weights layer[QW3_MAX_LAYER];
 } qw3_weights;
@@ -826,11 +920,30 @@ typedef struct {
 typedef struct qw3_inkling_state qw3_inkling_state;
 typedef struct qw3_inkling_weights qw3_inkling_weights;
 
+typedef struct {
+    /* PLE n-gram predecessor tokens (oldest-first, length = ple_ngram_size - 1). */
+    int ple_prev_tokens[8];
+    int ple_prev_len;
+    /* PLE dilated depthwise conv1d history:
+     * shape [hc_dim][ple_conv_hist], row-major per channel, oldest-first. */
+    float *ple_conv_state;
+    int ple_conv_hist;
+    int ple_hc_dim;
+    /* QSA indexer CPU cache (10 full-attention layers):
+     *   qsa_k_raw[fl][ctx_size][idx_dim]  (raw indexer keys before pooling)
+     *   qsa_k_pool[fl][max_pools][idx_dim] (pooled+normed+rotated keys) */
+    float *qsa_k_raw;
+    float *qsa_k_pool;
+    int qsa_max_pools;
+    int qsa_idx_dim;
+} qw3_qwen4_state;
+
 struct qw3_session {
     qw3_inkling_state *inkling;
     qw3_engine *engine;
     qw3_kv_cache kv;
     qw3_deltanet_state dn;
+    qw3_qwen4_state q4;
 #ifndef QW3_NO_METAL
     qw3_metal_session *metal;
     int metal_n_gpu_layers;
@@ -907,6 +1020,9 @@ struct qw3_engine {
     qw3_backend backend;
     bool metal_ready;
     bool metal_weights_active;
+    int q4_cpu_moe_start_layer;
+    bool q4_metal_fitted;
+    uint64_t q4_gpu_mapped_bytes;
 };
 
 /* =========================================================================
@@ -1372,6 +1488,98 @@ static void metadata_parse_one(qw3_model *m, qw3_cursor *c,
     META_STR("tokenizer.ggml.model", tokenizer_model);
     META_STR("tokenizer.ggml.pre", tokenizer_pre);
 
+    META_I64("split.no", split_no);
+    META_I64("split.count", split_count);
+    META_I64("split.tensors.count", split_tensors_count);
+
+    META_I64("qwen4exp.block_count", block_count);
+    META_I64("qwen4exp.context_length", context_length);
+    META_I64("qwen4exp.embedding_length", embedding_length);
+    META_I64("qwen4exp.attention.head_count", head_count);
+    META_I64("qwen4exp.attention.head_count_kv", head_count_kv);
+    META_I64("qwen4exp.attention.key_length", key_length);
+    META_I64("qwen4exp.attention.value_length", value_length);
+    META_I64("qwen4exp.expert_count", expert_count);
+    META_I64("qwen4exp.expert_used_count", expert_used_count);
+    META_I64("qwen4exp.expert_feed_forward_length", expert_ffn_length);
+    META_I64("qwen4exp.expert_shared_feed_forward_length", expert_shared_ffn_length);
+    META_I64("qwen4exp.nextn_predict_layers", nextn_predict_layers);
+    META_I64("qwen4exp.ssm.conv_kernel", ssm_conv_kernel);
+    META_I64("qwen4exp.ssm.state_size", ssm_state_size);
+    META_I64("qwen4exp.ssm.group_count", ssm_group_count);
+    META_I64("qwen4exp.ssm.time_step_rank", ssm_time_step_rank);
+    META_I64("qwen4exp.ssm.inner_size", ssm_inner_size);
+    META_I64("qwen4exp.full_attention_interval", full_attention_interval);
+    META_I64("qwen4exp.rope.dimension_count", rope_dimension_count);
+    META_F32("qwen4exp.rope.freq_base", rope_freq_base);
+    META_F32("qwen4exp.attention.layer_norm_rms_epsilon", rms_eps);
+#define QWEN4_I64(name, field) \
+    do { if (qw3_key_is(key, "qwen4exp." name)) { m->qwen4.field = (int)gguf_read_i64(c, type); return; } } while (0)
+    QWEN4_I64("hyper_connection.count", hc_count);
+    QWEN4_I64("hyper_connection.low_rank", hc_low_rank);
+    QWEN4_I64("attention.indexer.head_count", indexer_head_count);
+    QWEN4_I64("attention.indexer.key_length", indexer_key_length);
+    QWEN4_I64("attention.indexer.top_k", indexer_top_k);
+    QWEN4_I64("ple.ngram_size", ple_ngram_size);
+    QWEN4_I64("ple.heads_per_ngram", ple_heads_per_ngram);
+    QWEN4_I64("ple.conv_kernel", ple_conv_kernel);
+    QWEN4_I64("embedding_length_per_layer_input", ple_head_dim);
+#undef QWEN4_I64
+    if (qw3_key_is(key, "qwen4exp.ple.eos_token_id")) {
+        m->qwen4.ple_eos_token_id = gguf_read_i64(c, type);
+        return;
+    }
+    if (qw3_key_is(key, "qwen4exp.ple.image_token_id")) {
+        m->qwen4.ple_image_token_id = gguf_read_i64(c, type);
+        return;
+    }
+    if (qw3_key_is(key, "qwen4exp.attention.compress_ratios")) {
+        if (type != QW3_GGUF_TYPE_ARRAY) qw3_die("qwen4exp compress_ratios is not an array");
+        uint32_t item_type; uint64_t count = 0;
+        if (!cursor_u32(c, &item_type) || !cursor_u64(c, &count)) qw3_die(c->error);
+        for (uint64_t i = 0; i < count; i++) {
+            int r = (int)gguf_read_i64(c, item_type);
+            if (r > 0) m->qwen4.indexer_compress_ratio = r;
+        }
+        return;
+    }
+    if (qw3_key_is(key, "qwen4exp.ple.layers")) {
+        if (type != QW3_GGUF_TYPE_ARRAY) qw3_die("qwen4exp ple.layers is not an array");
+        uint32_t item_type; uint64_t count = 0;
+        if (!cursor_u32(c, &item_type) || !cursor_u64(c, &count)) qw3_die(c->error);
+        for (uint64_t i = 0; i < count; i++) {
+            int lid = (int)gguf_read_i64(c, item_type);
+            if (i == 0) m->qwen4.ple_layer = lid;
+        }
+        return;
+    }
+    if (qw3_key_is(key, "qwen4exp.ple.layer_multipliers")) {
+        if (type != QW3_GGUF_TYPE_ARRAY) qw3_die("qwen4exp ple.layer_multipliers is not an array");
+        uint32_t item_type; uint64_t count = 0;
+        if (!cursor_u32(c, &item_type) || !cursor_u64(c, &count)) qw3_die(c->error);
+        if (count > 8) qw3_die("too many ple layer_multipliers");
+        for (uint64_t i = 0; i < count; i++) {
+            m->qwen4.ple_multipliers[i] = (uint64_t)gguf_read_i64(c, item_type);
+        }
+        m->qwen4.ple_multipliers_len = (int)count;
+        return;
+    }
+    if (qw3_key_is(key, "qwen4exp.ple.head_offsets") ||
+        qw3_key_is(key, "qwen4exp.ple.head_vocab_sizes")) {
+        const bool is_off = qw3_key_is(key, "qwen4exp.ple.head_offsets");
+        if (type != QW3_GGUF_TYPE_ARRAY) qw3_die("qwen4exp ple head array is not an array");
+        uint32_t item_type; uint64_t count = 0;
+        if (!cursor_u32(c, &item_type) || !cursor_u64(c, &count)) qw3_die(c->error);
+        if (count > 32) qw3_die("too many ple heads");
+        uint32_t *dst = is_off ? m->qwen4.ple_head_offsets : m->qwen4.ple_head_vocab_sizes;
+        for (uint64_t i = 0; i < count; i++) {
+            dst[i] = (uint32_t)gguf_read_i64(c, item_type);
+        }
+        if (is_off) m->qwen4.ple_head_offsets_len = (int)count;
+        else m->qwen4.ple_head_vocab_sizes_len = (int)count;
+        return;
+    }
+
     META_I64("qwen35moe.block_count", block_count);
     META_I64("qwen35moe.context_length", context_length);
     META_I64("qwen35moe.embedding_length", embedding_length);
@@ -1485,7 +1693,8 @@ static void metadata_parse_one(qw3_model *m, qw3_cursor *c,
     }
 
     if (qw3_key_is(key, "qwen35moe.rope.dimension_sections") ||
-        qw3_key_is(key, "qwen35.rope.dimension_sections")) {
+        qw3_key_is(key, "qwen35.rope.dimension_sections") ||
+        qw3_key_is(key, "qwen4exp.rope.dimension_sections")) {
         if (type != QW3_GGUF_TYPE_ARRAY) qw3_die("rope sections metadata is not an array");
         uint32_t arr_type;
         uint64_t arr_len;
@@ -1545,9 +1754,13 @@ static void metadata_validate(qw3_model *m) {
     } else if (qw3_streq(m->meta.architecture,
                          qw3_spec_qwen38_dense.architecture)) {
         m->spec = &qw3_spec_qwen38_dense;
+    } else if (qw3_streq(m->meta.architecture,
+                         qw3_spec_qwen4_moe.architecture)) {
+        m->spec = &qw3_spec_qwen4_moe;
+        m->qwen4.active = true;
     } else {
         fprintf(stderr,
-                "qw3: GGUF architecture is '%.*s' (expected qwen35moe or qwen35)\n",
+                "qw3: GGUF architecture is '%.*s' (expected qwen35moe, qwen35, or qwen4exp)\n",
                 (int)m->meta.architecture.len, m->meta.architecture.ptr);
         exit(1);
     }
@@ -1579,10 +1792,27 @@ static void metadata_validate(qw3_model *m) {
         CHECK_I64(nextn_predict_layers, spec->gguf_block_count - spec->n_layer);
     }
 
-    if (m->n_tensors != (uint32_t)spec->expected_tensors) {
+    if (spec->expected_tensors > 0 &&
+        m->n_tensors != (uint32_t)spec->expected_tensors) {
         fprintf(stderr, "qw3: GGUF tensor count is %u (expected %d)\n",
                 m->n_tensors, spec->expected_tensors);
         exit(1);
+    }
+    if (m->qwen4.active) {
+        if (m->qwen4.hc_count <= 1 || m->qwen4.hc_low_rank <= 0) {
+            qw3_die("invalid qwen4exp hyper_connection parameters");
+        }
+        if (m->qwen4.ple_layer >= 0) {
+            m->qwen4.ple_n_heads =
+                (m->qwen4.ple_ngram_size - 1) * m->qwen4.ple_heads_per_ngram;
+            if (m->qwen4.ple_ngram_size < 2 || m->qwen4.ple_ngram_size > 8 ||
+                m->qwen4.ple_n_heads <= 0 || m->qwen4.ple_n_heads > 32 ||
+                m->qwen4.ple_multipliers_len < m->qwen4.ple_ngram_size ||
+                m->qwen4.ple_head_offsets_len < m->qwen4.ple_n_heads ||
+                m->qwen4.ple_head_vocab_sizes_len < m->qwen4.ple_n_heads) {
+                qw3_die("invalid qwen4exp PLE n-gram metadata");
+            }
+        }
     }
 
     if (fabsf(m->meta.rope_freq_base - spec->rope_theta) > 0.5f) {
@@ -1647,9 +1877,115 @@ static void parse_tensors(qw3_model *m, qw3_cursor *c) {
     }
 }
 
+static const char *tensor_type_name(uint32_t type);
+static qw3_tensor *model_find_tensor(const qw3_model *m, const char *name);
+
+static void model_read_ple_split_shard(qw3_model *m, const char *path) {
+    if (m->meta.split_count != 2 || m->meta.split_no != 0) return;
+    if (model_find_tensor(m, "per_layer_token_embd.weight") != NULL) return;
+
+    const char *marker = strstr(path, "-00001-of-");
+    if (!marker) return;
+    size_t len = strlen(path);
+    char *shard2 = qw3_xmalloc(len + 1);
+    memcpy(shard2, path, len + 1);
+    size_t off = (size_t)(marker - path);
+    shard2[off + 5] = '2'; /* "-00001-of-" -> "-00002-of-" */
+
+    int fd = open(shard2, O_RDONLY);
+    if (fd == -1) {
+        fprintf(stderr, "qw3: cannot open split shard 2 '%s': %s\n",
+                shard2, strerror(errno));
+        free(shard2);
+        exit(1);
+    }
+    struct stat st;
+    if (fstat(fd, &st) == -1 || st.st_size < 32) {
+        fprintf(stderr, "qw3: invalid split shard 2 '%s'\n", shard2);
+        close(fd);
+        free(shard2);
+        exit(1);
+    }
+    /* Keep the 10+ GiB Engram table CPU-only (MAP_PRIVATE + MADV_RANDOM) so it
+     * never wires GPU VRAM on unified-memory Apple Silicon. */
+    void *map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (map == MAP_FAILED) {
+        fprintf(stderr, "qw3: cannot mmap split shard 2 '%s': %s\n",
+                shard2, strerror(errno));
+        close(fd);
+        free(shard2);
+        exit(1);
+    }
+#ifdef MADV_RANDOM
+    (void)madvise(map, (size_t)st.st_size, MADV_RANDOM);
+#endif
+    m->ple_fd = fd;
+    m->ple_map = (uint8_t *)map;
+    m->ple_map_size = (uint64_t)st.st_size;
+
+    qw3_cursor c = {
+        .base = m->ple_map,
+        .size = m->ple_map_size,
+        .pos = 0,
+        .error = {0},
+    };
+    uint32_t magic = 0, version = 0;
+    uint64_t n_tensors = 0, n_kv = 0;
+    if (!cursor_u32(&c, &magic) || magic != QW3_GGUF_MAGIC ||
+        !cursor_u32(&c, &version) || version != 3 ||
+        !cursor_u64(&c, &n_tensors) || !cursor_u64(&c, &n_kv)) {
+        qw3_die("invalid GGUF v3 header in split shard 2");
+    }
+    for (uint64_t i = 0; i < n_kv; i++) {
+        qw3_str key;
+        uint32_t kv_type = 0;
+        if (!cursor_string(&c, &key) || !cursor_u32(&c, &kv_type)) {
+            qw3_die(c.error);
+        }
+        gguf_skip_value(&c, kv_type);
+    }
+    bool found = false;
+    for (uint64_t i = 0; i < n_tensors; i++) {
+        qw3_tensor t;
+        memset(&t, 0, sizeof(t));
+        qw3_str s;
+        if (!cursor_string(&c, &s) || !cursor_u32(&c, &t.ndim)) qw3_die(c.error);
+        t.name = s.ptr;
+        t.name_len = s.len;
+        if (t.ndim == 0 || t.ndim > QW3_MAX_DIMS) qw3_die("invalid shard 2 tensor ndim");
+        t.elements = 1;
+        for (uint32_t d = 0; d < t.ndim; d++) {
+            if (!cursor_u64(&c, &t.dim[d])) qw3_die(c.error);
+            t.elements *= t.dim[d];
+        }
+        if (!cursor_u32(&c, &t.type) || !cursor_u64(&c, &t.rel_offset)) qw3_die(c.error);
+        if (qw3_streq(s, "per_layer_token_embd.weight")) {
+            m->ple_embd_tensor = t;
+            found = true;
+        }
+    }
+    m->ple_tensor_data_offset = align_up(c.pos, 32);
+    if (found) {
+        m->ple_embd_tensor.offset = m->ple_tensor_data_offset + m->ple_embd_tensor.rel_offset;
+        if (m->ple_embd_tensor.offset > m->ple_map_size) {
+            qw3_die("per_layer_token_embd.weight points outside shard 2");
+        }
+        m->has_ple_embd = true;
+        qw3_log(stderr, QW3_LOG_TIMING,
+                "qw3: mapped CPU-only Engram/PLE shard %s (%.2f GiB, %s [%llu x %llu])\n",
+                shard2, (double)m->ple_map_size / (1024.0 * 1024.0 * 1024.0),
+                tensor_type_name(m->ple_embd_tensor.type),
+                (unsigned long long)m->ple_embd_tensor.dim[0],
+                (unsigned long long)m->ple_embd_tensor.dim[1]);
+    }
+    free(shard2);
+}
+
 static void model_read_gguf(qw3_model *m, const char *path, bool metal_mapping) {
     memset(m, 0, sizeof(*m));
     m->fd = -1;
+    m->ple_fd = -1;
+    m->qwen4.ple_layer = -1;
 
     int fd = open(path, O_RDONLY);
     if (fd == -1) qw3_die_errno("cannot open model", path);
@@ -1698,6 +2034,7 @@ static void model_read_gguf(qw3_model *m, const char *path, bool metal_mapping) 
         metadata_parse_one(m, &c, key, kv_type);
     }
     parse_tensors(m, &c);
+    model_read_ple_split_shard(m, path);
 }
 
 static void model_release(qw3_model *m) {
@@ -1705,6 +2042,8 @@ static void model_release(qw3_model *m) {
     free(m->meta.token_types);
     free(m->meta.merge_texts);
     free(m->tensors);
+    if (m->ple_map) munmap(m->ple_map, (size_t)m->ple_map_size);
+    if (m->ple_fd >= 0) close(m->ple_fd);
     if (m->map) munmap(m->map, (size_t)m->map_size);
     if (m->fd >= 0) close(m->fd);
 }
@@ -1777,13 +2116,65 @@ static void weights_bind_attention(const qw3_model *m,
                                    qw3_layer_weights *lw, int il) {
     char name[128];
     const bool is_full = qw3_spec_layer_is_full_attention(spec, (uint32_t)il);
+    const bool is_q4 = m->qwen4.active;
 
-    snprintf(name, sizeof(name), "blk.%d.attn_norm.weight", il);
-    require_tensor(m, name, QW3_TENSOR_F32, 1,
-                   (uint64_t)spec->n_embd, 0, 0, &lw->attn_norm);
-    snprintf(name, sizeof(name), "blk.%d.post_attention_norm.weight", il);
-    require_tensor(m, name, QW3_TENSOR_F32, 1,
-                   (uint64_t)spec->n_embd, 0, 0, &lw->ffn_norm);
+    if (is_q4) {
+        const uint64_t hc = (uint64_t)m->qwen4.hc_count;
+        const uint64_t hc_dim = hc * (uint64_t)spec->n_embd;
+        const uint64_t hc_lr = (uint64_t)m->qwen4.hc_low_rank;
+        snprintf(name, sizeof(name), "blk.%d.hc_attn_norm.weight", il);
+        require_tensor(m, name, QW3_TENSOR_F32, 1, hc_dim, 0, 0, &lw->hc_attn_norm);
+        snprintf(name, sizeof(name), "blk.%d.hc_attn_up.weight", il);
+        require_tensor(m, name, QW3_TENSOR_ANY, 2, hc_lr, hc_dim, 0, &lw->hc_attn_up);
+        snprintf(name, sizeof(name), "blk.%d.hc_attn_down_inject.weight", il);
+        require_optional_tensor(m, name, QW3_TENSOR_ANY, 2, hc_dim, hc_lr + hc, 0,
+                                &lw->hc_attn_down_inject);
+        if (!lw->hc_attn_down_inject) {
+            snprintf(name, sizeof(name), "blk.%d.hc_attn_down.weight", il);
+            require_tensor(m, name, QW3_TENSOR_ANY, 2, hc_dim, hc_lr, 0, &lw->hc_attn_down);
+            snprintf(name, sizeof(name), "blk.%d.hc_attn_inject.weight", il);
+            require_tensor(m, name, QW3_TENSOR_ANY, 2, hc_dim, hc, 0, &lw->hc_attn_inject);
+        }
+
+        snprintf(name, sizeof(name), "blk.%d.hc_ffn_norm.weight", il);
+        require_tensor(m, name, QW3_TENSOR_F32, 1, hc_dim, 0, 0, &lw->hc_ffn_norm);
+        snprintf(name, sizeof(name), "blk.%d.hc_ffn_up.weight", il);
+        require_tensor(m, name, QW3_TENSOR_ANY, 2, hc_lr, hc_dim, 0, &lw->hc_ffn_up);
+        snprintf(name, sizeof(name), "blk.%d.hc_ffn_down_inject.weight", il);
+        require_optional_tensor(m, name, QW3_TENSOR_ANY, 2, hc_dim, hc_lr + hc, 0,
+                                &lw->hc_ffn_down_inject);
+        if (!lw->hc_ffn_down_inject) {
+            snprintf(name, sizeof(name), "blk.%d.hc_ffn_down.weight", il);
+            require_tensor(m, name, QW3_TENSOR_ANY, 2, hc_dim, hc_lr, 0, &lw->hc_ffn_down);
+            snprintf(name, sizeof(name), "blk.%d.hc_ffn_inject.weight", il);
+            require_tensor(m, name, QW3_TENSOR_ANY, 2, hc_dim, hc, 0, &lw->hc_ffn_inject);
+        }
+
+        if (m->qwen4.ple_layer == il) {
+            snprintf(name, sizeof(name), "blk.%d.ple_key.weight", il);
+            require_tensor(m, name, QW3_TENSOR_ANY, 2,
+                           (uint64_t)spec->n_embd, hc_dim, 0, &lw->ple_key);
+            snprintf(name, sizeof(name), "blk.%d.ple_value.weight", il);
+            require_tensor(m, name, QW3_TENSOR_ANY, 2,
+                           (uint64_t)spec->n_embd, (uint64_t)spec->n_embd, 0, &lw->ple_value);
+            snprintf(name, sizeof(name), "blk.%d.ple_norm_key.weight", il);
+            require_tensor(m, name, QW3_TENSOR_F32, 1, hc_dim, 0, 0, &lw->ple_norm_key);
+            snprintf(name, sizeof(name), "blk.%d.ple_norm_query.weight", il);
+            require_tensor(m, name, QW3_TENSOR_F32, 1, hc_dim, 0, 0, &lw->ple_norm_query);
+            snprintf(name, sizeof(name), "blk.%d.ple_norm_conv.weight", il);
+            require_tensor(m, name, QW3_TENSOR_F32, 1, hc_dim, 0, 0, &lw->ple_norm_conv);
+            snprintf(name, sizeof(name), "blk.%d.ple_conv1d.weight", il);
+            require_tensor(m, name, QW3_TENSOR_ANY, 2,
+                           (uint64_t)m->qwen4.ple_conv_kernel, hc_dim, 0, &lw->ple_conv1d);
+        }
+    } else {
+        snprintf(name, sizeof(name), "blk.%d.attn_norm.weight", il);
+        require_tensor(m, name, QW3_TENSOR_F32, 1,
+                       (uint64_t)spec->n_embd, 0, 0, &lw->attn_norm);
+        snprintf(name, sizeof(name), "blk.%d.post_attention_norm.weight", il);
+        require_tensor(m, name, QW3_TENSOR_F32, 1,
+                       (uint64_t)spec->n_embd, 0, 0, &lw->ffn_norm);
+    }
 
     if (is_full) {
         snprintf(name, sizeof(name), "blk.%d.attn_q.weight", il);
@@ -1808,17 +2199,44 @@ static void weights_bind_attention(const qw3_model *m,
         require_tensor(m, name, QW3_TENSOR_ANY, 2,
                        (uint64_t)spec->n_head * (uint64_t)spec->n_head_dim,
                        (uint64_t)spec->n_embd, 0, &lw->attn_o_proj);
+        if (is_q4 && m->qwen4.indexer_head_count > 0) {
+            const uint64_t idx_dim = (uint64_t)m->qwen4.indexer_key_length;
+            const uint64_t idx_qh = (uint64_t)m->qwen4.indexer_head_count;
+            snprintf(name, sizeof(name), "blk.%d.indexer.q_proj.weight", il);
+            require_tensor(m, name, QW3_TENSOR_ANY, 2,
+                           (uint64_t)spec->n_embd, idx_qh * idx_dim, 0,
+                           &lw->indexer_q_proj);
+            snprintf(name, sizeof(name), "blk.%d.indexer.k_proj.weight", il);
+            require_tensor(m, name, QW3_TENSOR_ANY, 2,
+                           (uint64_t)spec->n_embd, idx_dim, 0,
+                           &lw->indexer_k_proj);
+            snprintf(name, sizeof(name), "blk.%d.indexer.q_norm.weight", il);
+            require_tensor(m, name, QW3_TENSOR_F32, 1, idx_dim, 0, 0,
+                           &lw->indexer_q_norm);
+            snprintf(name, sizeof(name), "blk.%d.indexer.k_norm.weight", il);
+            require_tensor(m, name, QW3_TENSOR_F32, 1, idx_dim, 0, 0,
+                           &lw->indexer_k_norm);
+        }
         return;
     }
 
-    snprintf(name, sizeof(name), "blk.%d.attn_qkv.weight", il);
-    require_tensor(m, name, QW3_TENSOR_ANY, 2,
-                   (uint64_t)spec->n_embd, spec_tensor_linear_qkv(spec), 0,
-                   &lw->linear_qkv_proj);
-    snprintf(name, sizeof(name), "blk.%d.attn_gate.weight", il);
-    require_tensor(m, name, QW3_TENSOR_ANY, 2,
-                   (uint64_t)spec->n_embd, (uint64_t)spec->n_linear_inner, 0,
-                   &lw->linear_gate_proj);
+    if (is_q4) {
+        snprintf(name, sizeof(name), "blk.%d.attn_qkv_gate.weight", il);
+        require_optional_tensor(m, name, QW3_TENSOR_ANY, 2,
+                                (uint64_t)spec->n_embd,
+                                spec_tensor_linear_qkv(spec) + (uint64_t)spec->n_linear_inner,
+                                0, &lw->linear_qkv_gate);
+    }
+    if (!lw->linear_qkv_gate) {
+        snprintf(name, sizeof(name), "blk.%d.attn_qkv.weight", il);
+        require_tensor(m, name, QW3_TENSOR_ANY, 2,
+                       (uint64_t)spec->n_embd, spec_tensor_linear_qkv(spec), 0,
+                       &lw->linear_qkv_proj);
+        snprintf(name, sizeof(name), "blk.%d.attn_gate.weight", il);
+        require_tensor(m, name, QW3_TENSOR_ANY, 2,
+                       (uint64_t)spec->n_embd, (uint64_t)spec->n_linear_inner, 0,
+                       &lw->linear_gate_proj);
+    }
     snprintf(name, sizeof(name), "blk.%d.ssm_a", il);
     require_tensor(m, name, QW3_TENSOR_F32, 1,
                    (uint64_t)spec->n_linear_v_heads, 0, 0, &lw->linear_ssm_a);
@@ -1834,16 +2252,25 @@ static void weights_bind_attention(const qw3_model *m,
     require_tensor(m, name, QW3_TENSOR_F32, 1,
                    (uint64_t)spec->n_linear_head_dim, 0, 0,
                    &lw->linear_ssm_norm);
-    snprintf(name, sizeof(name), "blk.%d.ssm_alpha.weight", il);
-    require_tensor(m, name, QW3_TENSOR_ANY, 2,
-                   (uint64_t)spec->n_embd,
-                   (uint64_t)spec->n_linear_v_heads, 0,
-                   &lw->linear_ssm_alpha);
-    snprintf(name, sizeof(name), "blk.%d.ssm_beta.weight", il);
-    require_tensor(m, name, QW3_TENSOR_ANY, 2,
-                   (uint64_t)spec->n_embd,
-                   (uint64_t)spec->n_linear_v_heads, 0,
-                   &lw->linear_ssm_beta);
+    if (is_q4) {
+        snprintf(name, sizeof(name), "blk.%d.ssm_beta_alpha.weight", il);
+        require_optional_tensor(m, name, QW3_TENSOR_ANY, 2,
+                                (uint64_t)spec->n_embd,
+                                2ull * (uint64_t)spec->n_linear_v_heads, 0,
+                                &lw->linear_ssm_beta_alpha);
+    }
+    if (!lw->linear_ssm_beta_alpha) {
+        snprintf(name, sizeof(name), "blk.%d.ssm_alpha.weight", il);
+        require_tensor(m, name, QW3_TENSOR_ANY, 2,
+                       (uint64_t)spec->n_embd,
+                       (uint64_t)spec->n_linear_v_heads, 0,
+                       &lw->linear_ssm_alpha);
+        snprintf(name, sizeof(name), "blk.%d.ssm_beta.weight", il);
+        require_tensor(m, name, QW3_TENSOR_ANY, 2,
+                       (uint64_t)spec->n_embd,
+                       (uint64_t)spec->n_linear_v_heads, 0,
+                       &lw->linear_ssm_beta);
+    }
     snprintf(name, sizeof(name), "blk.%d.ssm_conv1d.weight", il);
     require_tensor(m, name, QW3_TENSOR_ANY, 2,
                    (uint64_t)spec->n_linear_conv_k,
@@ -1907,7 +2334,7 @@ static void weights_bind_moe_ffn(const qw3_model *m,
 }
 
 static void weights_bind(qw3_engine *e) {
-    const qw3_model *m = &e->model;
+    qw3_model *m = &e->model;
     const qw3_model_spec *spec = m->spec;
     qw3_weights *w = &e->weights;
 
@@ -1915,8 +2342,28 @@ static void weights_bind(qw3_engine *e) {
     require_tensor(m, "token_embd.weight", QW3_TENSOR_ANY, 2,
                    (uint64_t)spec->n_embd, (uint64_t)spec->n_vocab, 0,
                    &w->token_embd);
-    require_tensor(m, "output_norm.weight", QW3_TENSOR_F32, 1,
-                   (uint64_t)spec->n_embd, 0, 0, &w->output_norm);
+    if (m->qwen4.active) {
+        const uint64_t hc_dim = (uint64_t)m->qwen4.hc_count * (uint64_t)spec->n_embd;
+        const uint64_t hc_lr = (uint64_t)m->qwen4.hc_low_rank;
+        require_tensor(m, "output_hc_norm.weight", QW3_TENSOR_F32, 1,
+                       hc_dim, 0, 0, &w->output_hc_norm);
+        require_tensor(m, "output_hc_down.weight", QW3_TENSOR_ANY, 2,
+                       hc_dim, hc_lr, 0, &w->output_hc_down);
+        require_tensor(m, "output_hc_up.weight", QW3_TENSOR_ANY, 2,
+                       hc_lr, hc_dim, 0, &w->output_hc_up);
+        if (m->qwen4.ple_layer >= 0) {
+            qw3_tensor *ple = model_find_tensor(m, "per_layer_token_embd.weight");
+            if (!ple && m->has_ple_embd) ple = &m->ple_embd_tensor;
+            if (!ple) qw3_die("missing per_layer_token_embd.weight (need shard 2 GGUF)");
+            if (ple->ndim != 2 || ple->dim[0] != (uint64_t)m->qwen4.ple_head_dim) {
+                qw3_die("per_layer_token_embd.weight has unexpected shape");
+            }
+            w->per_layer_token_embd = ple;
+        }
+    } else {
+        require_tensor(m, "output_norm.weight", QW3_TENSOR_F32, 1,
+                       (uint64_t)spec->n_embd, 0, 0, &w->output_norm);
+    }
     require_tensor(m, "output.weight", QW3_TENSOR_ANY, 2,
                    (uint64_t)spec->n_embd, (uint64_t)spec->n_vocab, 0,
                    &w->output);
@@ -1968,6 +2415,9 @@ static const char *tensor_type_name(uint32_t type) {
 }
 
 static const uint8_t *tensor_data(const qw3_model *m, const qw3_tensor *t) {
+    if (m->has_ple_embd && t == &m->ple_embd_tensor && m->ple_map) {
+        return m->ple_map + t->offset;
+    }
     return m->map + t->offset;
 }
 
@@ -3759,6 +4209,51 @@ static void topk_desc(const float *scores, int n, int k,
 
 #include "qw3_inkling_cpu.inc"
 
+static void qw3_cpu_k_expert_rows(void *ptr, uint64_t begin, uint64_t end) {
+    qw3_cpu_quant_matvec_ud *p = (qw3_cpu_quant_matvec_ud *)ptr;
+    float tmp[QW3_QK_K];
+    for (uint64_t row = begin; row < end; row++) {
+        const uint8_t *src = p->base + row * p->blocks_per_row * p->block_size;
+        float sum = 0.0f;
+        for (uint64_t b = 0; b < p->blocks_per_row; b++) {
+            cpu_dequant_k_block(p->type, src + b * p->block_size, tmp);
+            const float *xx = p->x + b * QW3_QK_K;
+            for (uint64_t i = 0; i < QW3_QK_K; i++) sum += tmp[i] * xx[i];
+        }
+        p->y[row] = sum;
+    }
+}
+
+static bool cpu_matvec_expert_any(const qw3_model *m, const qw3_tensor *w,
+                                  int expert, const float *x, float *y) {
+    if (!m || !w || w->ndim != 3 || !x || !y) return false;
+    if (w->type == QW3_TENSOR_IQ3_S) return cpu_matvec_iq3_s_expert(m, w, expert, x, y);
+    if (w->type == QW3_TENSOR_IQ4_XS) return cpu_matvec_iq4_xs_expert(m, w, expert, x, y);
+    if (w->type == QW3_TENSOR_Q6_K) return cpu_matvec_q6_k_expert(m, w, expert, x, y);
+    const uint64_t n_in = w->dim[0];
+    const uint64_t n_out = w->dim[1];
+    const uint64_t n_expert = w->dim[2];
+    if (expert < 0 || (uint64_t)expert >= n_expert) return false;
+    const uint64_t k_bs = cpu_quant_k_block_size(w->type);
+    if (k_bs != 0 && (n_in % QW3_QK_K) == 0) {
+        const uint64_t bpr = n_in / QW3_QK_K;
+        const uint8_t *base = tensor_data(m, w) +
+                              (uint64_t)expert * n_out * bpr * k_bs;
+        qw3_cpu_quant_matvec_ud ud = {
+            .base = base,
+            .type = w->type,
+            .blocks_per_row = bpr,
+            .block_size = k_bs,
+            .n_in = n_in,
+            .x = x,
+            .y = y,
+        };
+        qw3_cpu_parallel_rows(n_out, qw3_cpu_k_expert_rows, &ud);
+        return true;
+    }
+    return false;
+}
+
 static bool cpu_moe_layer(qw3_engine *e, int il, const float *x,
                           float *out, int *top_ids, float *top_scores) {
     if (!e || il < 0 || il >= QW3_N_LAYER || !x || !out) return false;
@@ -3827,24 +4322,23 @@ static bool cpu_moe_layer(qw3_engine *e, int il, const float *x,
 
     for (int k = 0; k < QW3_N_EXPERT_USED; k++) {
         route_w[k] /= route_sum;
-        ok = cpu_matvec_iq3_s_expert_pair(m, lw->ffn_gate_exps,
-                                          lw->ffn_up_exps, ids[k],
-                                          x, gate, up);
+        if (lw->ffn_gate_exps->type == QW3_TENSOR_IQ3_S &&
+            lw->ffn_up_exps->type == QW3_TENSOR_IQ3_S) {
+            ok = cpu_matvec_iq3_s_expert_pair(m, lw->ffn_gate_exps,
+                                              lw->ffn_up_exps, ids[k],
+                                              x, gate, up);
+        } else {
+            ok = false;
+        }
         if (!ok) {
-            ok = cpu_matvec_iq3_s_expert(m, lw->ffn_gate_exps, ids[k], x, gate) &&
-                 cpu_matvec_iq3_s_expert(m, lw->ffn_up_exps, ids[k], x, up);
+            ok = cpu_matvec_expert_any(m, lw->ffn_gate_exps, ids[k], x, gate) &&
+                 cpu_matvec_expert_any(m, lw->ffn_up_exps, ids[k], x, up);
         }
         if (!ok) goto done;
         for (int i = 0; i < QW3_N_FF_EXP; i++) {
             hidden[i] = cpu_silu(gate[i]) * up[i];
         }
-        if (lw->ffn_down_exps->type == QW3_TENSOR_IQ4_XS) {
-            ok = cpu_matvec_iq4_xs_expert(m, lw->ffn_down_exps, ids[k], hidden, down);
-        } else if (lw->ffn_down_exps->type == QW3_TENSOR_Q6_K) {
-            ok = cpu_matvec_q6_k_expert(m, lw->ffn_down_exps, ids[k], hidden, down);
-        } else {
-            ok = false;
-        }
+        ok = cpu_matvec_expert_any(m, lw->ffn_down_exps, ids[k], hidden, down);
         if (!ok) goto done;
         for (int i = 0; i < QW3_N_EMBD; i++) {
             out[i] += route_w[k] * down[i];
@@ -3910,7 +4404,11 @@ static bool cpu_gqa_project_token(qw3_engine *e, int il, int pos,
     float *xn = qw3_xmalloc((size_t)spec->n_embd * sizeof(float));
     float *qfull = qw3_xmalloc((size_t)spec->n_head * hd * 2 * sizeof(float));
 
-    cpu_rmsnorm(xn, x, m, lw->attn_norm, (uint64_t)spec->n_embd);
+    if (lw->attn_norm) {
+        cpu_rmsnorm(xn, x, m, lw->attn_norm, (uint64_t)spec->n_embd);
+    } else {
+        memcpy(xn, x, (size_t)spec->n_embd * sizeof(float));
+    }
     bool ok = cpu_matvec(m, lw->attn_q_proj, xn, qfull) &&
               cpu_matvec(m, lw->attn_k_proj, xn, k) &&
               cpu_matvec(m, lw->attn_v_proj, xn, v);
@@ -4298,6 +4796,816 @@ done:
     free(k);
     free(q);
     return ok;
+}
+
+static void cpu_grouped_rmsnorm(float *dst, const float *x, const qw3_model *m,
+                                const qw3_tensor *weight, int hc, int n_embd) {
+    for (int c = 0; c < hc; c++) {
+        const float *xc = x + (size_t)c * (size_t)n_embd;
+        float *dc = dst + (size_t)c * (size_t)n_embd;
+        double ss = 0.0;
+        for (int i = 0; i < n_embd; i++) ss += (double)xc[i] * (double)xc[i];
+        const float scale = 1.0f / sqrtf((float)(ss / (double)n_embd) + QW3_RMS_EPS);
+        const uint64_t base = (uint64_t)c * (uint64_t)n_embd;
+        for (int i = 0; i < n_embd; i++) {
+            dc[i] = xc[i] * scale * tensor_read_dense_1d(m, weight, base + (uint64_t)i);
+        }
+    }
+}
+
+static bool cpu_qwen4_hc_mix(const qw3_model *m,
+                             const qw3_tensor *w_norm,
+                             const qw3_tensor *w_down_inject,
+                             const qw3_tensor *w_down,
+                             const qw3_tensor *w_inject,
+                             const qw3_tensor *w_up,
+                             const float *res_hc,
+                             float *mixed_out,
+                             float *inject_out) {
+    const int n_embd = m->spec->n_embd;
+    const int hc = m->qwen4.hc_count;
+    const int hc_dim = hc * n_embd;
+    const int hc_lr = m->qwen4.hc_low_rank;
+    const float inv_hc = 1.0f / (float)hc;
+
+    float *xn = qw3_xmalloc((size_t)hc_dim * sizeof(float));
+    float *lo = qw3_xmalloc((size_t)hc_lr * sizeof(float));
+    float *gate = qw3_xmalloc((size_t)hc_dim * sizeof(float));
+    bool ok = true;
+
+    cpu_grouped_rmsnorm(xn, res_hc, m, w_norm, hc, n_embd);
+
+    if (w_down_inject) {
+        float *lo_inj = qw3_xmalloc((size_t)(hc_lr + hc) * sizeof(float));
+        ok = cpu_matvec(m, w_down_inject, xn, lo_inj);
+        if (ok) {
+            for (int i = 0; i < hc_lr; i++) lo[i] = cpu_silu(lo_inj[i] * inv_hc);
+            if (inject_out) {
+                for (int c = 0; c < hc; c++) inject_out[c] = lo_inj[hc_lr + c] * inv_hc;
+            }
+        }
+        free(lo_inj);
+    } else {
+        ok = cpu_matvec(m, w_down, xn, lo);
+        if (ok) {
+            for (int i = 0; i < hc_lr; i++) lo[i] = cpu_silu(lo[i] * inv_hc);
+            if (inject_out && w_inject) {
+                ok = cpu_matvec(m, w_inject, xn, inject_out);
+                if (ok) {
+                    for (int c = 0; c < hc; c++) inject_out[c] *= inv_hc;
+                }
+            }
+        }
+    }
+    if (ok) ok = cpu_matvec(m, w_up, lo, gate);
+    if (ok) {
+        for (int j = 0; j < n_embd; j++) {
+            float acc = 0.0f;
+            for (int c = 0; c < hc; c++) {
+                const int idx = c * n_embd + j;
+                const float g = 1.0f / (1.0f + expf(-gate[idx]));
+                acc += xn[idx] * g;
+            }
+            mixed_out[j] = acc * inv_hc;
+        }
+    }
+
+    free(gate);
+    free(lo);
+    free(xn);
+    return ok;
+}
+
+static void cpu_qwen4_hc_combine(float *res_hc, const float *block_out,
+                                 const float *inject, int hc, int n_embd) {
+    for (int c = 0; c < hc; c++) {
+        const float w = 2.0f / (1.0f + expf(-inject[c]));
+        float *dst = res_hc + (size_t)c * (size_t)n_embd;
+        for (int j = 0; j < n_embd; j++) {
+            dst[j] += w * block_out[j];
+        }
+    }
+}
+
+/* Compute Qwen4-Exp Engram/PLE n-gram embedding for one token on CPU via mmap
+ * and advance prev_tokens (oldest-first, length = ngram_size - 1). */
+static bool cpu_qwen4_ple_lookup(const qw3_model *m, const qw3_weights *w,
+                                 int *prev_tokens, int prev_len,
+                                 int token, float *ple_emb) {
+    const int n_gram = m->qwen4.ple_ngram_size;
+    const int per_gram = m->qwen4.ple_heads_per_ngram;
+    const int head_dim = m->qwen4.ple_head_dim;
+    const int64_t eos = m->qwen4.ple_eos_token_id;
+
+    int64_t ctx[8];
+    ctx[0] = (int64_t)token;
+    bool cut = false;
+    for (int s = 1; s < n_gram; s++) {
+        int idx = prev_len - s;
+        int64_t t = (cut || idx < 0) ? -1 : (int64_t)prev_tokens[idx];
+        cut = cut || t < 0 || t == eos;
+        ctx[s] = cut ? eos : t;
+    }
+
+    for (int n = 2; n <= n_gram; n++) {
+        uint64_t mixed = (uint64_t)ctx[0] * m->qwen4.ple_multipliers[0];
+        for (int j = 1; j < n; j++) {
+            mixed ^= (uint64_t)ctx[j] * m->qwen4.ple_multipliers[j];
+        }
+        const int base = (n - 2) * per_gram;
+        for (int g = 0; g < per_gram; g++) {
+            const int h = base + g;
+            const uint64_t row = (mixed % (uint64_t)m->qwen4.ple_head_vocab_sizes[h]) +
+                                 (uint64_t)m->qwen4.ple_head_offsets[h];
+            if (!tensor_read_dense_row(m, w->per_layer_token_embd, row,
+                                       ple_emb + (size_t)h * (size_t)head_dim)) {
+                return false;
+            }
+        }
+    }
+
+    if (prev_len > 0) {
+        for (int i = 0; i < prev_len - 1; i++) prev_tokens[i] = prev_tokens[i + 1];
+        prev_tokens[prev_len - 1] = token;
+    }
+    return true;
+}
+
+#ifndef QW3_NO_METAL
+typedef struct {
+    const qw3_model *m;
+    const qw3_weights *w;
+    const int *tokens;
+    const uint64_t *ple_rows;
+    float *emb_batch;
+    float *ple_batch;
+    uint32_t ntok;
+    uint32_t n_embd;
+    uint32_t ple_n_heads;
+    uint32_t ple_head_dim;
+    uint32_t ple_dim;
+    uint32_t n_workers;
+    uint64_t ple_row_bytes;
+    uint64_t emb_row_bytes;
+    uintptr_t page_size;
+    volatile int failed;
+} cpu_q4_ple_batch_ud;
+
+#ifdef __APPLE__
+static void cpu_q4_ple_madvise_worker(void *ptr, size_t w_idx) {
+    cpu_q4_ple_batch_ud *p = (cpu_q4_ple_batch_ud *)ptr;
+    const uint32_t t0 = (uint32_t)(((uint64_t)w_idx * p->ntok) / p->n_workers);
+    const uint32_t t1 = (uint32_t)(((uint64_t)(w_idx + 1u) * p->ntok) / p->n_workers);
+    const uintptr_t pmask = ~(p->page_size - 1u);
+    const uint8_t *emb_base = tensor_data(p->m, p->w->token_embd);
+    const uint8_t *ple_base = (p->ple_batch && p->w->per_layer_token_embd)
+        ? tensor_data(p->m, p->w->per_layer_token_embd) : NULL;
+    for (uint32_t t = t0; t < t1; t++) {
+        if (emb_base && p->emb_row_bytes > 0) {
+            uintptr_t addr = (uintptr_t)(emb_base + (uint64_t)p->tokens[t] * p->emb_row_bytes);
+            uintptr_t p0 = addr & pmask;
+            size_t len = (size_t)((addr + p->emb_row_bytes - p0 + p->page_size - 1u) & pmask);
+            (void)madvise((void *)p0, len, MADV_WILLNEED);
+        }
+        if (ple_base && p->ple_row_bytes > 0) {
+            const uint64_t *rows = p->ple_rows + (size_t)t * p->ple_n_heads;
+            for (uint32_t h = 0; h < p->ple_n_heads; h++) {
+                uintptr_t addr = (uintptr_t)(ple_base + rows[h] * p->ple_row_bytes);
+                uintptr_t p0 = addr & pmask;
+                size_t len = (size_t)((addr + p->ple_row_bytes - p0 + p->page_size - 1u) & pmask);
+                (void)madvise((void *)p0, len, MADV_WILLNEED);
+            }
+        }
+    }
+}
+
+static void cpu_q4_ple_read_worker(void *ptr, size_t w_idx) {
+    cpu_q4_ple_batch_ud *p = (cpu_q4_ple_batch_ud *)ptr;
+    const uint32_t t0 = (uint32_t)(((uint64_t)w_idx * p->ntok) / p->n_workers);
+    const uint32_t t1 = (uint32_t)(((uint64_t)(w_idx + 1u) * p->ntok) / p->n_workers);
+    for (uint32_t t = t0; t < t1; t++) {
+        if (p->failed) return;
+        if (!tensor_read_dense_row(p->m, p->w->token_embd, (uint64_t)p->tokens[t],
+                                   p->emb_batch + (size_t)t * (size_t)p->n_embd)) {
+            p->failed = 1;
+            return;
+        }
+        if (p->ple_batch) {
+            const uint64_t *rows = p->ple_rows + (size_t)t * p->ple_n_heads;
+            float *dst = p->ple_batch + (size_t)t * (size_t)p->ple_dim;
+            for (uint32_t h = 0; h < p->ple_n_heads; h++) {
+                if (!tensor_read_dense_row(p->m, p->w->per_layer_token_embd, rows[h],
+                                           dst + (size_t)h * (size_t)p->ple_head_dim)) {
+                    p->failed = 1;
+                    return;
+                }
+            }
+        }
+    }
+}
+#endif
+
+static uint64_t cpu_tensor_row_bytes(const qw3_tensor *t) {
+    if (!t || t->ndim < 2 || t->dim[1] == 0) return 0;
+    const uint64_t n = t->dim[0];
+    if (t->type == QW3_TENSOR_F32) return n * 4ull;
+    if (t->type == QW3_TENSOR_F16 || t->type == QW3_TENSOR_BF16) return n * 2ull;
+    if (t->type == QW3_TENSOR_Q8_0) return (n / 32ull) * 34ull;
+    const uint64_t kb = cpu_quant_k_block_size(t->type);
+    if (kb) return (n / QW3_QK_K) * kb;
+    const uint64_t lb = cpu_quant_lowbit_block_size(t->type);
+    if (lb) return (n / QW3_QK_K) * lb;
+    return 0;
+}
+
+static bool cpu_qwen4_ple_batch_lookup(const qw3_model *m, const qw3_weights *w,
+                                       int *prev_tokens, int prev_len,
+                                       const int *tokens, uint32_t ntok,
+                                       uint32_t n_embd, float *emb_batch,
+                                       float *ple_batch) {
+    if (ntok == 0) return true;
+#ifdef __APPLE__
+    if (ntok >= 8u) {
+        const int n_gram = m->qwen4.ple_ngram_size;
+        const int per_gram = m->qwen4.ple_heads_per_ngram;
+        const int head_dim = m->qwen4.ple_head_dim;
+        const uint32_t n_heads = ple_batch ? (uint32_t)m->qwen4.ple_n_heads : 0u;
+        const uint32_t ple_dim = n_heads * (uint32_t)head_dim;
+        const int64_t eos = m->qwen4.ple_eos_token_id;
+        uint64_t *ple_rows = ple_batch
+            ? (uint64_t *)qw3_xmalloc((size_t)ntok * (size_t)n_heads * sizeof(uint64_t))
+            : NULL;
+        if (ple_batch) {
+            for (uint32_t t = 0; t < ntok; t++) {
+                int64_t ctx[8];
+                ctx[0] = (int64_t)tokens[t];
+                bool cut = false;
+                for (int s = 1; s < n_gram; s++) {
+                    int idx = prev_len - s;
+                    int64_t pt = (cut || idx < 0) ? -1 : (int64_t)prev_tokens[idx];
+                    cut = cut || pt < 0 || pt == eos;
+                    ctx[s] = cut ? eos : pt;
+                }
+                uint64_t *out_r = ple_rows + (size_t)t * n_heads;
+                for (int n = 2; n <= n_gram; n++) {
+                    uint64_t mixed = (uint64_t)ctx[0] * m->qwen4.ple_multipliers[0];
+                    for (int j = 1; j < n; j++) {
+                        mixed ^= (uint64_t)ctx[j] * m->qwen4.ple_multipliers[j];
+                    }
+                    const int base = (n - 2) * per_gram;
+                    for (int g = 0; g < per_gram; g++) {
+                        const int h = base + g;
+                        out_r[h] = (mixed % (uint64_t)m->qwen4.ple_head_vocab_sizes[h]) +
+                                   (uint64_t)m->qwen4.ple_head_offsets[h];
+                    }
+                }
+                if (prev_len > 0) {
+                    for (int i = 0; i < prev_len - 1; i++) prev_tokens[i] = prev_tokens[i + 1];
+                    prev_tokens[prev_len - 1] = tokens[t];
+                }
+            }
+        }
+        long ps = sysconf(_SC_PAGESIZE);
+        uintptr_t page_size = (ps > 0) ? (uintptr_t)ps : 16384u;
+        uint64_t ple_rb = (ple_batch && w->per_layer_token_embd)
+            ? cpu_tensor_row_bytes(w->per_layer_token_embd) : 0ull;
+        uint64_t emb_rb = cpu_tensor_row_bytes(w->token_embd);
+        uint32_t n_workers = ntok < 10u ? ntok : 10u;
+        cpu_q4_ple_batch_ud ud = {
+            .m = m, .w = w, .tokens = tokens, .ple_rows = ple_rows,
+            .emb_batch = emb_batch, .ple_batch = ple_batch,
+            .ntok = ntok, .n_embd = n_embd,
+            .ple_n_heads = n_heads, .ple_head_dim = (uint32_t)head_dim,
+            .ple_dim = ple_dim, .n_workers = n_workers,
+            .ple_row_bytes = ple_rb, .emb_row_bytes = emb_rb,
+            .page_size = page_size, .failed = 0,
+        };
+        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+        if (ple_batch && ple_rb > 0) {
+            /* Probe up to 16 sample pages via mincore: only run madvise(MADV_WILLNEED)
+             * when cold (non-resident pages), avoiding syscall overhead when warm. */
+            const uint8_t *ple_base = tensor_data(m, w->per_layer_token_embd);
+            const uintptr_t pmask = ~(page_size - 1u);
+            const size_t total_rows = (size_t)ntok * n_heads;
+            const size_t step = total_rows > 16u ? (total_rows / 16u) : 1u;
+            int need_madvise = 0;
+            for (size_t i = 0; i < total_rows && !need_madvise; i += step) {
+                uintptr_t addr = (uintptr_t)(ple_base + ple_rows[i] * ple_rb);
+                char vec = 0;
+                if (mincore((const void *)(addr & pmask), page_size, &vec) == 0 && (vec & 1) == 0) {
+                    need_madvise = 1;
+                }
+            }
+            if (need_madvise) {
+                dispatch_apply_f(n_workers, q, &ud, cpu_q4_ple_madvise_worker);
+            }
+        }
+        dispatch_apply_f(n_workers, q, &ud, cpu_q4_ple_read_worker);
+        free(ple_rows);
+        return !ud.failed;
+    }
+#endif
+    const uint32_t ple_dim = ple_batch
+        ? (uint32_t)(m->qwen4.ple_n_heads * m->qwen4.ple_head_dim) : 0u;
+    for (uint32_t t = 0; t < ntok; t++) {
+        if (!tensor_read_dense_row(m, w->token_embd, (uint64_t)tokens[t],
+                                   emb_batch + (size_t)t * (size_t)n_embd)) {
+            return false;
+        }
+        if (ple_batch) {
+            if (!cpu_qwen4_ple_lookup(m, w, prev_tokens, prev_len, tokens[t],
+                                      ple_batch + (size_t)t * (size_t)ple_dim)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+#endif
+
+static bool cpu_qwen4_ple_layer(qw3_session *s, int il, const float *ple_emb,
+                                float *res_hc) {
+    const qw3_model *m = &s->engine->model;
+    const qw3_layer_weights *lw = &s->engine->weights.layer[il];
+    const int n_embd = m->spec->n_embd;
+    const int hc = m->qwen4.hc_count;
+    const int hc_dim = hc * n_embd;
+    const int K = m->qwen4.ple_conv_kernel;
+    const int dil = m->qwen4.ple_ngram_size;
+    const int hist = (K - 1) * dil;
+
+    float *key_raw = qw3_xmalloc((size_t)hc_dim * sizeof(float));
+    float *key = qw3_xmalloc((size_t)hc_dim * sizeof(float));
+    float *value = qw3_xmalloc((size_t)n_embd * sizeof(float));
+    float *query = qw3_xmalloc((size_t)hc_dim * sizeof(float));
+    float *gated = qw3_xmalloc((size_t)hc_dim * sizeof(float));
+    float *norm_conv = qw3_xmalloc((size_t)hc_dim * sizeof(float));
+
+    bool ok = cpu_matvec(m, lw->ple_key, ple_emb, key_raw) &&
+              cpu_matvec(m, lw->ple_value, ple_emb, value);
+    if (!ok) goto done;
+
+    cpu_grouped_rmsnorm(key, key_raw, m, lw->ple_norm_key, hc, n_embd);
+    cpu_grouped_rmsnorm(query, res_hc, m, lw->ple_norm_query, hc, n_embd);
+
+    const float inv_sqrt_d = 1.0f / sqrtf((float)n_embd);
+    for (int c = 0; c < hc; c++) {
+        double dot = 0.0;
+        const float *kc = key + (size_t)c * (size_t)n_embd;
+        const float *qc = query + (size_t)c * (size_t)n_embd;
+        for (int j = 0; j < n_embd; j++) dot += (double)kc[j] * (double)qc[j];
+        const float sv = (float)dot * inv_sqrt_d;
+        const float mag = sqrtf(fmaxf(fabsf(sv), 1.0e-6f));
+        const float sgn = sv > 0.0f ? 1.0f : (sv < 0.0f ? -1.0f : 0.0f);
+        const float g = 1.0f / (1.0f + expf(-(sgn * mag)));
+        float *gc = gated + (size_t)c * (size_t)n_embd;
+        for (int j = 0; j < n_embd; j++) gc[j] = g * value[j];
+    }
+
+    cpu_grouped_rmsnorm(norm_conv, gated, m, lw->ple_norm_conv, hc, n_embd);
+
+    /* Dilated depthwise causal conv1d: out[ch] = sum_{k=0..K-1} w[k,ch] * x[t-(K-1-k)*dil] */
+    for (int ch = 0; ch < hc_dim; ch++) {
+        float *st = s->q4.ple_conv_state + (size_t)ch * (size_t)hist;
+        float sum = 0.0f;
+        for (int k = 0; k < K - 1; k++) {
+            const float xk = st[k * dil];
+            const float wk = tensor_read_dense_linear(m, lw->ple_conv1d,
+                                                      (uint64_t)ch * (uint64_t)K + (uint64_t)k);
+            sum += xk * wk;
+        }
+        sum += norm_conv[ch] *
+               tensor_read_dense_linear(m, lw->ple_conv1d,
+                                        (uint64_t)ch * (uint64_t)K + (uint64_t)(K - 1));
+        for (int i = 0; i < hist - 1; i++) st[i] = st[i + 1];
+        if (hist > 0) st[hist - 1] = norm_conv[ch];
+        res_hc[ch] += gated[ch] + cpu_silu(sum);
+    }
+
+done:
+    free(norm_conv);
+    free(gated);
+    free(query);
+    free(value);
+    free(key);
+    free(key_raw);
+    return ok;
+}
+
+static bool cpu_qwen4_deltanet_block(qw3_engine *e, int il, const float *x,
+                                     float *conv_state, float *state, float *out) {
+    const qw3_model_spec *spec = e->model.spec;
+    const qw3_model *m = &e->model;
+    const qw3_layer_weights *lw = &e->weights.layer[il];
+    const int qk_heads = spec->n_linear_qk_heads;
+    const int v_heads = spec->n_linear_v_heads;
+    const int hd = spec->n_linear_head_dim;
+    const uint64_t inner_dim = (uint64_t)v_heads * (uint64_t)hd;
+    const uint64_t qkv_dim = 2ull * (uint64_t)qk_heads * (uint64_t)hd + inner_dim;
+
+    float *qkv = qw3_xmalloc((size_t)qkv_dim * sizeof(float));
+    float *z = qw3_xmalloc((size_t)inner_dim * sizeof(float));
+    float *alpha = qw3_xmalloc((size_t)v_heads * sizeof(float));
+    float *beta = qw3_xmalloc((size_t)v_heads * sizeof(float));
+    float *conv = qw3_xmalloc((size_t)qkv_dim * sizeof(float));
+    float *qnorm = qw3_xmalloc((size_t)qk_heads * (size_t)hd * sizeof(float));
+    float *knorm = qw3_xmalloc((size_t)qk_heads * (size_t)hd * sizeof(float));
+    float *core = qw3_xmalloc((size_t)inner_dim * sizeof(float));
+    float *inner = qw3_xmalloc((size_t)inner_dim * sizeof(float));
+    bool ok = true;
+
+    if (lw->linear_qkv_gate) {
+        float *qkvz = qw3_xmalloc((size_t)(qkv_dim + inner_dim) * sizeof(float));
+        ok = cpu_matvec(m, lw->linear_qkv_gate, x, qkvz);
+        if (ok) {
+            memcpy(qkv, qkvz, (size_t)qkv_dim * sizeof(float));
+            memcpy(z, qkvz + qkv_dim, (size_t)inner_dim * sizeof(float));
+        }
+        free(qkvz);
+    } else {
+        ok = cpu_matvec(m, lw->linear_qkv_proj, x, qkv) &&
+             cpu_matvec(m, lw->linear_gate_proj, x, z);
+    }
+    if (!ok) goto done;
+
+    if (lw->linear_ssm_beta_alpha) {
+        float *ba = qw3_xmalloc((size_t)(2 * v_heads) * sizeof(float));
+        ok = cpu_matvec(m, lw->linear_ssm_beta_alpha, x, ba);
+        if (ok) {
+            memcpy(beta, ba, (size_t)v_heads * sizeof(float));
+            memcpy(alpha, ba + v_heads, (size_t)v_heads * sizeof(float));
+        }
+        free(ba);
+    } else {
+        ok = cpu_matvec(m, lw->linear_ssm_beta, x, beta) &&
+             cpu_matvec(m, lw->linear_ssm_alpha, x, alpha);
+    }
+    if (!ok) goto done;
+
+    ok = cpu_deltanet_conv1d_step(m, lw, qkv, conv_state, conv);
+    if (!ok) goto done;
+
+    const float *qraw = conv;
+    const float *kraw = conv + qk_heads * hd;
+    const float *vraw = kraw + qk_heads * hd;
+    for (int h = 0; h < qk_heads; h++) {
+        cpu_l2_norm_head(qnorm + h * hd, qraw + h * hd, hd);
+        cpu_l2_norm_head(knorm + h * hd, kraw + h * hd, hd);
+    }
+
+    for (int hv = 0; hv < v_heads; hv++) {
+        const int hk = hv % qk_heads;
+        const float *qh = qnorm + hk * hd;
+        const float *kh = knorm + hk * hd;
+        const float *vh = vraw + hv * hd;
+        float *sh = state + (uint64_t)hv * (uint64_t)hd * (uint64_t)hd;
+        float *oh = core + hv * hd;
+        const float bh = 1.0f / (1.0f + expf(-beta[hv]));
+        const float ah = cpu_softplus(alpha[hv] +
+                                      tensor_read_dense_1d(m, lw->linear_ssm_dt_bias,
+                                                           (uint64_t)hv));
+        const float gh = expf(ah * tensor_read_dense_1d(m, lw->linear_ssm_a,
+                                                        (uint64_t)hv));
+        float sk[128];
+        for (int i = 0; i < hd; i++) {
+            for (int j = 0; j < hd; j++) sh[i * hd + j] *= gh;
+        }
+        for (int j = 0; j < hd; j++) {
+            float acc = 0.0f;
+            for (int i = 0; i < hd; i++) acc += sh[i * hd + j] * kh[i];
+            sk[j] = acc;
+        }
+        for (int j = 0; j < hd; j++) {
+            const float d = (vh[j] - sk[j]) * bh;
+            for (int i = 0; i < hd; i++) sh[i * hd + j] += kh[i] * d;
+        }
+        for (int j = 0; j < hd; j++) {
+            float acc = 0.0f;
+            for (int i = 0; i < hd; i++) {
+                acc += sh[i * hd + j] * (qh[i] / sqrtf((float)hd));
+            }
+            oh[j] = acc;
+        }
+    }
+
+    /* Qwen4-Exp GDN uses sigmoid output gate (NOT silu). */
+    for (int hv = 0; hv < v_heads; hv++) {
+        float *dst = inner + hv * hd;
+        const float *src = core + hv * hd;
+        const float *zh = z + hv * hd;
+        double ss = 0.0;
+        for (int i = 0; i < hd; i++) ss += (double)src[i] * (double)src[i];
+        const float scale = 1.0f / sqrtf((float)(ss / (double)hd) + QW3_RMS_EPS);
+        for (int i = 0; i < hd; i++) {
+            const float gz = 1.0f / (1.0f + expf(-zh[i]));
+            dst[i] = src[i] * scale *
+                     tensor_read_dense_1d(m, lw->linear_ssm_norm, (uint64_t)i) * gz;
+        }
+    }
+
+    ok = cpu_matvec(m, lw->linear_ssm_out, inner, out);
+
+done:
+    free(inner);
+    free(core);
+    free(knorm);
+    free(qnorm);
+    free(conv);
+    free(beta);
+    free(alpha);
+    free(z);
+    free(qkv);
+    return ok;
+}
+
+typedef struct {
+    float score;
+    int block;
+} qw3_qsa_pair;
+
+static int qw3_qsa_pair_cmp_desc(const void *a, const void *b) {
+    const qw3_qsa_pair *pa = (const qw3_qsa_pair *)a;
+    const qw3_qsa_pair *pb = (const qw3_qsa_pair *)b;
+    if (pa->score > pb->score) return -1;
+    if (pa->score < pb->score) return 1;
+    return pa->block - pb->block;
+}
+
+static bool cpu_qwen4_qsa_block(qw3_session *s, int il, int pos, const float *x,
+                                float *k_cache, float *v_cache, float *out) {
+    qw3_engine *e = s->engine;
+    const qw3_model *m = &e->model;
+    const qw3_model_spec *spec = m->spec;
+    const qw3_layer_weights *lw = &e->weights.layer[il];
+    const int hd = spec->n_head_dim;
+    const uint64_t q_dim = (uint64_t)spec->n_head * (uint64_t)hd;
+    const uint64_t kv_dim = spec_tensor_cols_kv(spec);
+    const int fl = s->kv.full_layer_map[il];
+
+    float *q = qw3_xmalloc((size_t)q_dim * sizeof(float));
+    float *k = qw3_xmalloc((size_t)kv_dim * sizeof(float));
+    float *v = qw3_xmalloc((size_t)kv_dim * sizeof(float));
+    float *gate = qw3_xmalloc((size_t)q_dim * sizeof(float));
+    float *inner = qw3_xmalloc((size_t)q_dim * sizeof(float));
+    bool ok = cpu_gqa_project_token(e, il, pos, x, q, k, v, gate);
+    if (!ok) goto done;
+
+    memcpy(k_cache + (uint64_t)pos * kv_dim, k, (size_t)kv_dim * sizeof(float));
+    memcpy(v_cache + (uint64_t)pos * kv_dim, v, (size_t)kv_dim * sizeof(float));
+
+    const int kpool = m->qwen4.indexer_compress_ratio;
+    const int idx_dim = m->qwen4.indexer_key_length;
+    const int idx_qh = m->qwen4.indexer_head_count;
+    const int budget = m->qwen4.indexer_top_k;
+    bool use_qsa = (kpool > 1 && idx_dim > 0 && idx_qh > 0 && budget > 0 &&
+                    lw->indexer_k_proj && lw->indexer_q_proj &&
+                    s->q4.qsa_k_raw && s->q4.qsa_k_pool);
+
+    if (use_qsa) {
+        float *k_raw_layer = s->q4.qsa_k_raw +
+                             (uint64_t)fl * (uint64_t)s->ctx_size * (uint64_t)idx_dim;
+        float *k_pool_layer = s->q4.qsa_k_pool +
+                              (uint64_t)fl * (uint64_t)s->q4.qsa_max_pools * (uint64_t)idx_dim;
+        ok = cpu_matvec(m, lw->indexer_k_proj, x, k_raw_layer + (uint64_t)pos * (uint64_t)idx_dim);
+        if (!ok) goto done;
+
+        /* Whenever a group of kpool tokens completes, mean -> rms_norm -> IMRoPE(first_pos). */
+        if (((pos + 1) % kpool) == 0) {
+            const int b = pos / kpool;
+            float mean_k[256];
+            float normed_k[256];
+            for (int d = 0; d < idx_dim; d++) {
+                float acc = 0.0f;
+                for (int r = 0; r < kpool; r++) {
+                    acc += k_raw_layer[(uint64_t)(b * kpool + r) * (uint64_t)idx_dim + (uint64_t)d];
+                }
+                mean_k[d] = acc / (float)kpool;
+            }
+            cpu_rmsnorm(normed_k, mean_k, m, lw->indexer_k_norm, (uint64_t)idx_dim);
+            cpu_rope_head(normed_k, b * kpool, spec->rope_dim, spec->rope_theta);
+            memcpy(k_pool_layer + (uint64_t)b * (uint64_t)idx_dim, normed_k,
+                   (size_t)idx_dim * sizeof(float));
+        }
+
+        const int n_complete = (pos + 1) / kpool;
+        const int budget_blocks = budget / kpool;
+        if (n_complete <= budget_blocks) {
+            cpu_gqa_attend_inner_spec(spec, q, gate, k_cache, v_cache, pos + 1, inner);
+        } else {
+            float *q_idx = qw3_xmalloc((size_t)(idx_qh * idx_dim) * sizeof(float));
+            ok = cpu_matvec(m, lw->indexer_q_proj, x, q_idx);
+            if (!ok) { free(q_idx); goto done; }
+            for (int h = 0; h < idx_qh; h++) {
+                float tmp[256];
+                cpu_rmsnorm(tmp, q_idx + h * idx_dim, m, lw->indexer_q_norm, (uint64_t)idx_dim);
+                cpu_rope_head(tmp, pos, spec->rope_dim, spec->rope_theta);
+                memcpy(q_idx + h * idx_dim, tmp, (size_t)idx_dim * sizeof(float));
+            }
+            qw3_qsa_pair *pairs = qw3_xmalloc((size_t)n_complete * sizeof(*pairs));
+            const float inv_sqrt_idx = 1.0f / sqrtf((float)idx_dim);
+            for (int b = 0; b < n_complete; b++) {
+                const float *kp = k_pool_layer + (uint64_t)b * (uint64_t)idx_dim;
+                float sc = 0.0f;
+                for (int h = 0; h < idx_qh; h++) {
+                    const float *qh = q_idx + h * idx_dim;
+                    float dot = 0.0f;
+                    for (int d = 0; d < idx_dim; d++) dot += qh[d] * kp[d];
+                    if (dot > 0.0f) sc += dot;
+                }
+                pairs[b].score = sc * inv_sqrt_idx;
+                pairs[b].block = b;
+            }
+            qsort(pairs, (size_t)n_complete, sizeof(*pairs), qw3_qsa_pair_cmp_desc);
+
+            const int tail_start = n_complete * kpool;
+            const int n_tail = (pos + 1) - tail_start;
+            const int n_sel = budget_blocks * kpool + n_tail;
+            int *sel = qw3_xmalloc((size_t)n_sel * sizeof(int));
+            int si = 0;
+            for (int i = 0; i < budget_blocks; i++) {
+                const int b = pairs[i].block;
+                for (int r = 0; r < kpool; r++) sel[si++] = b * kpool + r;
+            }
+            for (int r = 0; r < n_tail; r++) sel[si++] = tail_start + r;
+
+            /* Sparse GQA attention over sel[0..n_sel-1]. */
+            const float attn_scale = 1.0f / sqrtf((float)hd);
+            const int group_size = spec->n_head / spec->n_head_kv;
+            float *probs = qw3_xmalloc((size_t)n_sel * sizeof(float));
+            for (int h = 0; h < spec->n_head; h++) {
+                const int kv_h = h / group_size;
+                const float *qh = q + (size_t)h * (size_t)hd;
+                const float *gh = gate + (size_t)h * (size_t)hd;
+                float *oh = inner + (size_t)h * (size_t)hd;
+                float max_s = -FLT_MAX;
+                for (int i = 0; i < n_sel; i++) {
+                    const float *kh = k_cache + (uint64_t)sel[i] * kv_dim + (uint64_t)kv_h * (uint64_t)hd;
+                    float dot = 0.0f;
+                    for (int d = 0; d < hd; d++) dot += qh[d] * kh[d];
+                    probs[i] = dot * attn_scale;
+                    if (probs[i] > max_s) max_s = probs[i];
+                }
+                float sum_p = 0.0f;
+                for (int i = 0; i < n_sel; i++) {
+                    probs[i] = expf(probs[i] - max_s);
+                    sum_p += probs[i];
+                }
+                const float inv_p = 1.0f / sum_p;
+                memset(oh, 0, (size_t)hd * sizeof(float));
+                for (int i = 0; i < n_sel; i++) {
+                    const float wv = probs[i] * inv_p;
+                    const float *vh = v_cache + (uint64_t)sel[i] * kv_dim + (uint64_t)kv_h * (uint64_t)hd;
+                    for (int d = 0; d < hd; d++) oh[d] += wv * vh[d];
+                }
+                for (int d = 0; d < hd; d++) {
+                    oh[d] *= 1.0f / (1.0f + expf(-gh[d]));
+                }
+            }
+            free(probs);
+            free(sel);
+            free(pairs);
+            free(q_idx);
+        }
+    } else {
+        cpu_gqa_attend_inner_spec(spec, q, gate, k_cache, v_cache, pos + 1, inner);
+    }
+
+    ok = cpu_matvec(m, lw->attn_o_proj, inner, out);
+
+done:
+    free(inner);
+    free(gate);
+    free(v);
+    free(k);
+    free(q);
+    return ok;
+}
+
+static int qw3_cpu_eval_qwen4_token(qw3_session *s, int token,
+                                    char *err, size_t errlen, FILE *trace,
+                                    bool trace_json, bool *trace_first_event) {
+    qw3_engine *e = s->engine;
+    const qw3_model *m = &e->model;
+    const qw3_model_spec *spec = m->spec;
+    const qw3_weights *w = &e->weights;
+    const int n_embd = spec->n_embd;
+    const int hc = m->qwen4.hc_count;
+    const int hc_dim = hc * n_embd;
+
+    float *emb = qw3_xmalloc((size_t)n_embd * sizeof(float));
+    float *res_hc = qw3_xmalloc((size_t)hc_dim * sizeof(float));
+    float *cur = qw3_xmalloc((size_t)n_embd * sizeof(float));
+    float *blk_out = qw3_xmalloc((size_t)n_embd * sizeof(float));
+    float *ple_emb = (m->qwen4.ple_layer >= 0) ?
+        qw3_xmalloc((size_t)(m->qwen4.ple_n_heads * m->qwen4.ple_head_dim) * sizeof(float)) : NULL;
+    float inject[16];
+
+    bool ok = tensor_read_dense_row(m, w->token_embd, (uint64_t)token, emb);
+    if (!ok) {
+        if (err && errlen) snprintf(err, errlen, "qwen4 embedding read failed");
+        goto done;
+    }
+    if (ple_emb) {
+        ok = cpu_qwen4_ple_lookup(m, w, s->q4.ple_prev_tokens, s->q4.ple_prev_len,
+                                  token, ple_emb);
+        if (!ok) {
+            if (err && errlen) snprintf(err, errlen, "qwen4 PLE n-gram lookup failed");
+            goto done;
+        }
+    }
+    for (int c = 0; c < hc; c++) {
+        memcpy(res_hc + (size_t)c * (size_t)n_embd, emb, (size_t)n_embd * sizeof(float));
+    }
+    trace_emit(trace, trace_json, trace_first_event, "embedding", -1, emb, n_embd);
+
+    for (int il = 0; il < spec->n_layer; il++) {
+        if (s->progress_fn) s->progress_fn(s->progress_ud, "layer", il, spec->n_layer);
+        const qw3_layer_weights *lw = &w->layer[il];
+
+        if (m->qwen4.ple_layer == il && ple_emb) {
+            ok = cpu_qwen4_ple_layer(s, il, ple_emb, res_hc);
+            if (!ok) {
+                if (err && errlen) snprintf(err, errlen, "qwen4 PLE layer %d failed", il);
+                goto done;
+            }
+        }
+
+        ok = cpu_qwen4_hc_mix(m, lw->hc_attn_norm, lw->hc_attn_down_inject,
+                              lw->hc_attn_down, lw->hc_attn_inject, lw->hc_attn_up,
+                              res_hc, cur, inject);
+        if (!ok) {
+            if (err && errlen) snprintf(err, errlen, "qwen4 hc_attn_mix %d failed", il);
+            goto done;
+        }
+
+        if (qw3_spec_layer_is_full_attention(spec, (uint32_t)il)) {
+            int fl = s->kv.full_layer_map[il];
+            float *k_cache = s->kv.k_cache +
+                             (uint64_t)fl * (uint64_t)s->ctx_size * spec_tensor_cols_kv(spec);
+            float *v_cache = s->kv.v_cache +
+                             (uint64_t)fl * (uint64_t)s->ctx_size * spec_tensor_cols_kv(spec);
+            ok = cpu_qwen4_qsa_block(s, il, s->kv.pos, cur, k_cache, v_cache, blk_out);
+        } else {
+            int dl = s->dn.linear_layer_map[il];
+            float *conv_state = s->dn.conv_state +
+                                (uint64_t)dl * spec_tensor_linear_qkv(spec) *
+                                (uint64_t)(spec->n_linear_conv_k - 1);
+            float *state = s->dn.state +
+                           (uint64_t)dl * (uint64_t)spec->n_linear_v_heads *
+                           (uint64_t)spec->n_linear_head_dim * (uint64_t)spec->n_linear_head_dim;
+            ok = cpu_qwen4_deltanet_block(e, il, cur, conv_state, state, blk_out);
+        }
+        if (!ok) {
+            if (err && errlen) snprintf(err, errlen, "qwen4 attn layer %d failed", il);
+            goto done;
+        }
+        cpu_qwen4_hc_combine(res_hc, blk_out, inject, hc, n_embd);
+
+        ok = cpu_qwen4_hc_mix(m, lw->hc_ffn_norm, lw->hc_ffn_down_inject,
+                              lw->hc_ffn_down, lw->hc_ffn_inject, lw->hc_ffn_up,
+                              res_hc, cur, inject);
+        if (!ok) {
+            if (err && errlen) snprintf(err, errlen, "qwen4 hc_ffn_mix %d failed", il);
+            goto done;
+        }
+        ok = cpu_moe_layer(e, il, cur, blk_out, NULL, NULL);
+        if (!ok) {
+            if (err && errlen) snprintf(err, errlen, "qwen4 moe layer %d failed", il);
+            goto done;
+        }
+        cpu_qwen4_hc_combine(res_hc, blk_out, inject, hc, n_embd);
+
+        trace_emit(trace, trace_json, trace_first_event,
+                   qw3_spec_layer_is_full_attention(spec, (uint32_t)il) ? "full" : "linear",
+                   il, res_hc, n_embd);
+    }
+
+    ok = cpu_qwen4_hc_mix(m, w->output_hc_norm, NULL,
+                          w->output_hc_down, NULL, w->output_hc_up,
+                          res_hc, cur, NULL);
+    if (!ok) {
+        if (err && errlen) snprintf(err, errlen, "qwen4 output_hc_mix failed");
+        goto done;
+    }
+    ok = cpu_matvec(m, w->output, cur, s->logits);
+    if (!ok) {
+        if (err && errlen) snprintf(err, errlen, "qwen4 output projection failed");
+        goto done;
+    }
+
+    token_vec_push(&s->tokens, token);
+    s->kv.pos++;
+    s->valid = true;
+    s->cpu_logits_valid = true;
+    if (s->progress_fn) s->progress_fn(s->progress_ud, "layer", spec->n_layer, spec->n_layer);
+
+done:
+    free(ple_emb);
+    free(blk_out);
+    free(cur);
+    free(res_hc);
+    free(emb);
+    return ok ? 0 : -1;
 }
 
 static bool qw3_cpu_eval_layer_span(qw3_session *s, int first_layer,
@@ -4814,6 +6122,138 @@ static void emit_trimmed_text(const qw3_vocab *vocab, const char *text,
  * =========================================================================
  */
 
+#ifndef QW3_NO_METAL
+static uint64_t qw3_q4_tensor_bytes(const qw3_tensor *t) {
+    if (!t || t->elements == 0) return 0;
+    const uint64_t n = t->elements;
+    switch (t->type) {
+        case QW3_TENSOR_F32:    return n * 4ull;
+        case QW3_TENSOR_F16:
+        case QW3_TENSOR_BF16:   return n * 2ull;
+        case QW3_TENSOR_Q8_0:   return (n / 32ull) * 34ull;
+        case QW3_TENSOR_IQ4_NL: return (n / 32ull) * 18ull;
+        case QW3_TENSOR_Q2_K:   return (n / 256ull) * 84ull;
+        case QW3_TENSOR_Q3_K:   return (n / 256ull) * 110ull;
+        case QW3_TENSOR_Q4_K:   return (n / 256ull) * 144ull;
+        case QW3_TENSOR_Q5_K:   return (n / 256ull) * 176ull;
+        case QW3_TENSOR_Q6_K:   return (n / 256ull) * 210ull;
+        case QW3_TENSOR_IQ2_XXS:return (n / 256ull) * 66ull;
+        case QW3_TENSOR_IQ2_XS: return (n / 256ull) * 74ull;
+        case QW3_TENSOR_IQ3_XXS:return (n / 256ull) * 98ull;
+        case QW3_TENSOR_IQ1_S:  return (n / 256ull) * 50ull;
+        case QW3_TENSOR_IQ3_S:  return (n / 256ull) * 110ull;
+        case QW3_TENSOR_IQ2_S:  return (n / 256ull) * 82ull;
+        case QW3_TENSOR_IQ4_XS: return (n / 256ull) * 136ull;
+        case QW3_TENSOR_IQ1_M:  return (n / 256ull) * 56ull;
+        default: return 0;
+    }
+}
+
+static bool qw3_str_eq(const char *s, uint64_t n, const char *lit) {
+    size_t ln = strlen(lit);
+    return n == (uint64_t)ln && memcmp(s, lit, ln) == 0;
+}
+
+static bool qw3_q4_tensor_is_gpu_used(const qw3_tensor *t, int cpu_moe_start) {
+    if (!t || !t->name || t->name_len == 0) return false;
+    if (qw3_str_eq(t->name, t->name_len, "token_embd.weight")) return false;
+    if (qw3_str_eq(t->name, t->name_len, "per_layer_token_embd.weight")) return false;
+    if (t->name_len > 4 && memcmp(t->name, "blk.", 4) == 0) {
+        uint64_t pos = 4;
+        long il = 0;
+        while (pos < t->name_len && t->name[pos] >= '0' && t->name[pos] <= '9') {
+            il = il * 10 + (t->name[pos] - '0');
+            pos++;
+        }
+        if (il >= 40) return false; /* MTP layer 40 unused */
+        if (il >= cpu_moe_start && pos < t->name_len && t->name[pos] == '.') {
+            const char *suf = t->name + pos + 1;
+            const uint64_t slen = t->name_len - (pos + 1);
+            if (qw3_str_eq(suf, slen, "ffn_gate_exps.weight") ||
+                qw3_str_eq(suf, slen, "ffn_up_exps.weight") ||
+                qw3_str_eq(suf, slen, "ffn_down_exps.weight")) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static int qw3_q4_map_metal_weights(qw3_engine *e) {
+    const qw3_model *m = &e->model;
+    const qw3_weights *w = &e->weights;
+    const int n_layer = m->spec ? m->spec->n_layer : 40;
+    uint64_t total_gpu = 0;
+    for (uint64_t i = 0; i < m->n_tensors; i++) {
+        if (qw3_q4_tensor_is_gpu_used(&m->tensors[i], n_layer)) {
+            total_gpu += qw3_q4_tensor_bytes(&m->tensors[i]);
+        }
+    }
+
+    const uint64_t rec_ws = qw3_metal_recommended_working_set_bytes();
+    /* Leave ~1200 MiB headroom for KV cache (up to ~704 MiB at ctx=32k F16) +
+     * DeltaNet state (~60 MiB) + prefill scratch (~450 MiB). On 17.76 GiB M5
+     * this keeps 38/40 MoE layers on GPU (16.49 GiB, 2 CPU layers) with 0 OOM. */
+    const uint64_t margin = 1200ull * 1024ull * 1024ull;
+    const uint64_t budget = (rec_ws > margin + 2048ull * 1024ull * 1024ull)
+        ? (rec_ws - margin)
+        : (rec_ws * 4ull) / 5ull;
+
+    int start = n_layer;
+    uint64_t cpu_moe_bytes = 0;
+    const char *env = getenv("QW3_Q4_CPU_MOE_LAYERS");
+    if (env && env[0]) {
+        int n_cpu = atoi(env);
+        if (n_cpu < 0) n_cpu = 0;
+        if (n_cpu > n_layer) n_cpu = n_layer;
+        start = n_layer - n_cpu;
+        for (int il = start; il < n_layer; il++) {
+            const qw3_layer_weights *lw = &w->layer[il];
+            cpu_moe_bytes += qw3_q4_tensor_bytes(lw->ffn_gate_exps) +
+                             qw3_q4_tensor_bytes(lw->ffn_up_exps) +
+                             qw3_q4_tensor_bytes(lw->ffn_down_exps);
+        }
+    } else if (budget > 0) {
+        while (start > 0 && (total_gpu - cpu_moe_bytes) > budget) {
+            start--;
+            const qw3_layer_weights *lw = &w->layer[start];
+            cpu_moe_bytes += qw3_q4_tensor_bytes(lw->ffn_gate_exps) +
+                             qw3_q4_tensor_bytes(lw->ffn_up_exps) +
+                             qw3_q4_tensor_bytes(lw->ffn_down_exps);
+        }
+    }
+
+    const uint64_t gpu_mapped = total_gpu - cpu_moe_bytes;
+    e->q4_cpu_moe_start_layer = start;
+    e->q4_gpu_mapped_bytes = gpu_mapped;
+    e->q4_metal_fitted = (rec_ws == 0 || gpu_mapped < rec_ws);
+
+    qw3_metal_map_range *ranges = qw3_xmalloc((size_t)m->n_tensors * sizeof(*ranges));
+    uint32_t nr = 0;
+    for (uint64_t i = 0; i < m->n_tensors; i++) {
+        const qw3_tensor *t = &m->tensors[i];
+        if (!qw3_q4_tensor_is_gpu_used(t, start)) continue;
+        uint64_t sz = qw3_q4_tensor_bytes(t);
+        if (sz == 0) continue;
+        ranges[nr].offset = t->offset;
+        ranges[nr].size = sz;
+        nr++;
+    }
+    int ok = qw3_metal_set_model_map_ranges(m->map, m->map_size, ranges, nr);
+    free(ranges);
+    if (ok) {
+        qw3_log(stderr, QW3_LOG_TIMING,
+                "qw3: Qwen4 Metal fit: %.2f GiB GPU weights (working set %.2f GiB), "
+                "CPU-MoE layers=%d/%d (%.2f GiB on CPU)\n",
+                (double)gpu_mapped / (1024.0 * 1024.0 * 1024.0),
+                (double)rec_ws / (1024.0 * 1024.0 * 1024.0),
+                n_layer - start, n_layer,
+                (double)cpu_moe_bytes / (1024.0 * 1024.0 * 1024.0));
+    }
+    return ok;
+}
+#endif
+
 int qw3_engine_open(qw3_engine **out, const qw3_engine_options *opt) {
     if (!out || !opt || !qw3_backend_supported(opt->backend)) {
         return -1;
@@ -4849,10 +6289,16 @@ int qw3_engine_open(qw3_engine **out, const qw3_engine_options *opt) {
             qw3_engine_close(e);
             return -1;
         }
-        uint64_t data_offset = e->model.tensor_data_offset;
-        uint64_t data_size = e->model.map_size - data_offset;
-        if (!qw3_metal_set_model_map_range(e->model.map, e->model.map_size,
-                                           data_offset, data_size)) {
+        int map_ok;
+        if (e->model.qwen4.active) {
+            map_ok = qw3_q4_map_metal_weights(e);
+        } else {
+            uint64_t data_offset = e->model.tensor_data_offset;
+            uint64_t data_size = e->model.map_size - data_offset;
+            map_ok = qw3_metal_set_model_map_range(e->model.map, e->model.map_size,
+                                                   data_offset, data_size);
+        }
+        if (!map_ok) {
             qw3_engine_close(e);
             return -1;
         }
@@ -4876,6 +6322,7 @@ int qw3_engine_set_weights_active(qw3_engine *e, bool active) {
         if (active == e->metal_weights_active) return 0;
         int ok;
         if (!active) ok = qw3_metal_release_model_views();
+        else if (e->model.qwen4.active) ok = qw3_q4_map_metal_weights(e);
         else {
             uint64_t offset = e->model.tensor_data_offset;
             ok = qw3_metal_set_model_map_range(e->model.map, e->model.map_size,
@@ -4916,6 +6363,10 @@ int qw3_engine_embd_dim(qw3_engine *e) {
 
 bool qw3_engine_is_inkling(qw3_engine *e) {
     return e && e->inkling;
+}
+
+bool qw3_engine_is_qwen4(qw3_engine *e) {
+    return e && e->model.qwen4.active;
 }
 
 bool qw3_engine_is_dense(qw3_engine *e) {
@@ -5159,6 +6610,9 @@ void qw3_chat_append_message(qw3_engine *e, qw3_tokens *tokens,
     emit_text(v, !strcmp(role, "model") ? "assistant" : role, tokens);
     emit_text(v, "\n", tokens);
     emit_trimmed_text(v, content ? content : "", tokens);
+    if (e->model.qwen4.active && !strcmp(role, "tool")) {
+        emit_text(v, "\n", tokens);
+    }
     emit_special_or_text(v, "<|im_end|>", v->im_end_id, tokens);
     emit_text(v, "\n", tokens);
 }
@@ -5170,6 +6624,13 @@ void qw3_chat_append_assistant_prefix(qw3_engine *e, qw3_tokens *tokens,
 
     emit_special_or_text(v, "<|im_start|>", v->im_start_id, tokens);
     emit_text(v, "assistant\n", tokens);
+    if (e->model.qwen4.active) {
+        emit_special_or_text(v, "<think>", v->think_id, tokens);
+        if (!qw3_think_mode_enabled(think_mode)) {
+            emit_special_or_text(v, "</think>", v->think_end_id, tokens);
+        }
+        return;
+    }
     if (qw3_think_mode_enabled(think_mode)) {
         emit_special_or_text(v, "<think>", v->think_id, tokens);
         emit_text(v, "\n", tokens);
@@ -5226,6 +6687,16 @@ void qw3_engine_summary(qw3_engine *e) {
         qw3_log(stderr, QW3_LOG_OK,
                 "qw3: moe: %d experts, top-%d routing + 1 shared, ff_dim=%d\n",
                 spec->n_expert, spec->n_expert_used, spec->n_ff_expert);
+    }
+    if (e->model.qwen4.active) {
+        qw3_log(stderr, QW3_LOG_OK,
+                "qw3: qwen4exp: hc=%d (lr=%d) ple_layer=%d (%dx%d CPU mmap) qsa=%s(comp=%d,budget=%d)\n",
+                e->model.qwen4.hc_count, e->model.qwen4.hc_low_rank,
+                e->model.qwen4.ple_layer, e->model.qwen4.ple_n_heads,
+                e->model.qwen4.ple_head_dim,
+                e->model.qwen4.indexer_top_k > 0 ? "on" : "off",
+                e->model.qwen4.indexer_compress_ratio,
+                e->model.qwen4.indexer_top_k);
     }
 }
 
@@ -5332,6 +6803,13 @@ void qw3_engine_inspect(qw3_engine *e, FILE *fp) {
             m->meta.bos_token_id, m->meta.eos_token_id,
             m->meta.padding_token_id, m->meta.tokenizer_merge_count,
             m->meta.add_bos_token ? "true" : "false");
+    if (m->qwen4.active) {
+        fprintf(fp, "qwen4exp: hc=%d hc_lr=%d ple_layer=%d ple_heads=%d ple_dim=%d ple_conv=%d(d=%d) qsa_comp=%d qsa_budget=%d\n",
+                m->qwen4.hc_count, m->qwen4.hc_low_rank, m->qwen4.ple_layer,
+                m->qwen4.ple_n_heads, m->qwen4.ple_head_dim,
+                m->qwen4.ple_conv_kernel, m->qwen4.ple_ngram_size,
+                m->qwen4.indexer_compress_ratio, m->qwen4.indexer_top_k);
+    }
     model_print_tensor_types(m, fp);
 }
 
@@ -6095,6 +7573,34 @@ int qw3_session_create(qw3_session **out, qw3_engine *e, int ctx_size) {
     s->dn.conv_state = qw3_xcalloc((size_t)conv_floats, sizeof(float));
     s->logits = qw3_xcalloc((size_t)spec->n_vocab, sizeof(float));
 
+    if (e->model.qwen4.active) {
+        const qw3_model *m = &e->model;
+        if (m->qwen4.ple_layer >= 0) {
+            s->q4.ple_prev_len = m->qwen4.ple_ngram_size - 1;
+            for (int i = 0; i < s->q4.ple_prev_len && i < 8; i++) {
+                s->q4.ple_prev_tokens[i] = (int)m->qwen4.ple_eos_token_id;
+            }
+            s->q4.ple_conv_hist = (m->qwen4.ple_conv_kernel - 1) * m->qwen4.ple_ngram_size;
+            s->q4.ple_hc_dim = m->qwen4.hc_count * spec->n_embd;
+            if (s->q4.ple_conv_hist > 0 && s->q4.ple_hc_dim > 0) {
+                s->q4.ple_conv_state = qw3_xcalloc(
+                    (size_t)s->q4.ple_hc_dim * (size_t)s->q4.ple_conv_hist, sizeof(float));
+            }
+        }
+        if (m->qwen4.indexer_compress_ratio > 1 && m->qwen4.indexer_key_length > 0 &&
+            e->backend == QW3_BACKEND_CPU) {
+            s->q4.qsa_idx_dim = m->qwen4.indexer_key_length;
+            s->q4.qsa_max_pools = (ctx_size + m->qwen4.indexer_compress_ratio - 1) /
+                                  m->qwen4.indexer_compress_ratio + 1;
+            s->q4.qsa_k_raw = qw3_xcalloc(
+                (size_t)s->kv.n_full_layers * (size_t)ctx_size * (size_t)s->q4.qsa_idx_dim,
+                sizeof(float));
+            s->q4.qsa_k_pool = qw3_xcalloc(
+                (size_t)s->kv.n_full_layers * (size_t)s->q4.qsa_max_pools * (size_t)s->q4.qsa_idx_dim,
+                sizeof(float));
+        }
+    }
+
 #ifndef QW3_NO_METAL
     if (e->backend == QW3_BACKEND_METAL) {
         if (!e->metal_ready) {
@@ -6149,6 +7655,9 @@ void qw3_session_free(qw3_session *s) {
     free(s->kv.v_cache);
     free(s->dn.state);
     free(s->dn.conv_state);
+    free(s->q4.ple_conv_state);
+    free(s->q4.qsa_k_raw);
+    free(s->q4.qsa_k_pool);
     inkling_state_free(s->inkling);
     qw3_tokens_free(&s->tokens);
     free(s->logits);
@@ -6211,6 +7720,26 @@ void qw3_session_invalidate(qw3_session *s) {
             (uint64_t)s->dn.n_linear_layers * spec_tensor_linear_qkv(spec) *
             (uint64_t)(spec->n_linear_conv_k - 1) : 0;
         memset(s->dn.conv_state, 0, (size_t)conv_floats * sizeof(float));
+    }
+    if (s->engine && s->engine->model.qwen4.active) {
+        const int eos = (int)s->engine->model.qwen4.ple_eos_token_id;
+        for (int i = 0; i < s->q4.ple_prev_len && i < 8; i++) {
+            s->q4.ple_prev_tokens[i] = eos;
+        }
+        if (s->q4.ple_conv_state && s->q4.ple_conv_hist > 0 && s->q4.ple_hc_dim > 0) {
+            memset(s->q4.ple_conv_state, 0,
+                   (size_t)s->q4.ple_hc_dim * (size_t)s->q4.ple_conv_hist * sizeof(float));
+        }
+        if (s->q4.qsa_k_raw && s->q4.qsa_idx_dim > 0) {
+            memset(s->q4.qsa_k_raw, 0,
+                   (size_t)s->kv.n_full_layers * (size_t)s->ctx_size * (size_t)s->q4.qsa_idx_dim *
+                   sizeof(float));
+        }
+        if (s->q4.qsa_k_pool && s->q4.qsa_idx_dim > 0 && s->q4.qsa_max_pools > 0) {
+            memset(s->q4.qsa_k_pool, 0,
+                   (size_t)s->kv.n_full_layers * (size_t)s->q4.qsa_max_pools * (size_t)s->q4.qsa_idx_dim *
+                   sizeof(float));
+        }
     }
 #ifndef QW3_NO_METAL
     if (s->metal) {
@@ -6301,6 +7830,10 @@ static int qw3_session_eval_inner(qw3_session *s, int token,
 
     qw3_engine *e = s->engine;
     const qw3_model *m = &e->model;
+    if (m->qwen4.active) {
+        return qw3_cpu_eval_qwen4_token(s, token, err, errlen, trace,
+                                        trace_json, trace_first_event);
+    }
     const qw3_weights *w = &e->weights;
     float *x0 = qw3_xmalloc((size_t)spec->n_embd * sizeof(float));
     float *x1 = qw3_xmalloc((size_t)spec->n_embd * sizeof(float));
@@ -15404,6 +16937,1731 @@ int qw3_engine_metal_session_gqa_cached_bench(qw3_engine *e, int token,
 }
 
 
+#ifndef QW3_NO_METAL
+#if defined(__aarch64__) || defined(__ARM_NEON)
+static inline float32x4_t qw3_neon_dot16_s8_f32(int8x16_t q, const float *x) {
+    int16x8_t lo16 = vmovl_s8(vget_low_s8(q));
+    int16x8_t hi16 = vmovl_s8(vget_high_s8(q));
+    float32x4_t a0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16))), vld1q_f32(x));
+    float32x4_t a1 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16))), vld1q_f32(x + 4));
+    float32x4_t a2 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16))), vld1q_f32(x + 8));
+    float32x4_t a3 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16))), vld1q_f32(x + 12));
+    return vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3));
+}
+
+static inline float32x4_t qw3_neon_dot16_u8_f32(uint8x16_t q, const float *x, float32x4_t *sx) {
+    uint16x8_t lo16 = vmovl_u8(vget_low_u8(q));
+    uint16x8_t hi16 = vmovl_u8(vget_high_u8(q));
+    float32x4_t x0 = vld1q_f32(x);
+    float32x4_t x1 = vld1q_f32(x + 4);
+    float32x4_t x2 = vld1q_f32(x + 8);
+    float32x4_t x3 = vld1q_f32(x + 12);
+    *sx = vaddq_f32(*sx, vaddq_f32(vaddq_f32(x0, x1), vaddq_f32(x2, x3)));
+    float32x4_t a0 = vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16))), x0);
+    float32x4_t a1 = vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo16))), x1);
+    float32x4_t a2 = vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16))), x2);
+    float32x4_t a3 = vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi16))), x3);
+    return vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3));
+}
+
+static void cpu_q4_iq4_xs_pair_neon(const uint8_t *base_g, const uint8_t *base_u,
+                                    uint64_t n_in, uint64_t n_out,
+                                    const float *x, float *gate_out, float *up_out) {
+    const uint64_t bpr = n_in / QW3_QK_K;
+    const uint64_t bs = 136ull;
+    const int8x16_t lut = vld1q_s8(qw3_iq4nl);
+    const uint8x16_t m0f = vdupq_n_u8(0x0f);
+    for (uint64_t row = 0; row < n_out; row++) {
+        const uint8_t *rg = base_g + row * bpr * bs;
+        const uint8_t *ru = base_u + row * bpr * bs;
+        float32x4_t sg = vdupq_n_f32(0.0f);
+        float32x4_t su = vdupq_n_f32(0.0f);
+        for (uint64_t b = 0; b < bpr; b++) {
+            const uint8_t *bg = rg + b * bs;
+            const uint8_t *bu = ru + b * bs;
+            const float dg = qw3_f16_to_f32(qw3_load_u16(bg));
+            const uint16_t sh_g = qw3_load_u16(bg + 2);
+            const uint8_t *sl_g = bg + 4;
+            const uint8_t *qs_g = bg + 8;
+            const float du = qw3_f16_to_f32(qw3_load_u16(bu));
+            const uint16_t sh_u = qw3_load_u16(bu + 2);
+            const uint8_t *sl_u = bu + 4;
+            const uint8_t *qs_u = bu + 8;
+            const float *xx = x + b * QW3_QK_K;
+            for (int ib = 0; ib < 8; ib++) {
+                const float *xg = xx + ib * 32;
+                const int lsg = ((sl_g[ib >> 1] >> (4 * (ib & 1))) & 0x0f) | (((sh_g >> (2 * ib)) & 0x03) << 4);
+                const float dlg = dg * (float)(lsg - 32);
+                const uint8x16_t qg = vld1q_u8(qs_g + ib * 16);
+                const int8x16_t g_lo = vqtbl1q_s8(lut, vandq_u8(qg, m0f));
+                const int8x16_t g_hi = vqtbl1q_s8(lut, vshrq_n_u8(qg, 4));
+                sg = vfmaq_n_f32(sg, vaddq_f32(qw3_neon_dot16_s8_f32(g_lo, xg),
+                                               qw3_neon_dot16_s8_f32(g_hi, xg + 16)), dlg);
+                const int lsu = ((sl_u[ib >> 1] >> (4 * (ib & 1))) & 0x0f) | (((sh_u >> (2 * ib)) & 0x03) << 4);
+                const float dlu = du * (float)(lsu - 32);
+                const uint8x16_t qu = vld1q_u8(qs_u + ib * 16);
+                const int8x16_t u_lo = vqtbl1q_s8(lut, vandq_u8(qu, m0f));
+                const int8x16_t u_hi = vqtbl1q_s8(lut, vshrq_n_u8(qu, 4));
+                su = vfmaq_n_f32(su, vaddq_f32(qw3_neon_dot16_s8_f32(u_lo, xg),
+                                               qw3_neon_dot16_s8_f32(u_hi, xg + 16)), dlu);
+            }
+        }
+        gate_out[row] = vaddvq_f32(sg);
+        up_out[row] = vaddvq_f32(su);
+    }
+}
+
+static void cpu_q4_q4_k_neon(const uint8_t *base, uint64_t n_in, uint64_t n_out,
+                             const float *x, float *y) {
+    const uint64_t bpr = n_in / QW3_QK_K;
+    const uint64_t bs = 144ull;
+    const uint8x16_t m0f = vdupq_n_u8(0x0f);
+    for (uint64_t row = 0; row < n_out; row++) {
+        const uint8_t *r = base + row * bpr * bs;
+        float sum = 0.0f;
+        for (uint64_t b = 0; b < bpr; b++) {
+            const uint8_t *blk = r + b * bs;
+            const float d = qw3_f16_to_f32(qw3_load_u16(blk));
+            const float dmin = qw3_f16_to_f32(qw3_load_u16(blk + 2));
+            const uint8_t *scales = blk + 4;
+            const uint8_t *qs = blk + 16;
+            const float *xx = x + b * QW3_QK_K;
+            int sc_idx = 0;
+            for (int j = 0; j < 256; j += 64) {
+                uint8_t sc0, min0, sc1, min1;
+                cpu_scale_min_k4(sc_idx++, scales, &sc0, &min0);
+                cpu_scale_min_k4(sc_idx++, scales, &sc1, &min1);
+                const uint8x16_t q0 = vld1q_u8(qs);
+                const uint8x16_t q1 = vld1q_u8(qs + 16);
+                float32x4_t sx0 = vdupq_n_f32(0.0f), sx1 = vdupq_n_f32(0.0f);
+                float32x4_t a0 = vaddq_f32(
+                    qw3_neon_dot16_u8_f32(vandq_u8(q0, m0f), xx + j, &sx0),
+                    qw3_neon_dot16_u8_f32(vandq_u8(q1, m0f), xx + j + 16, &sx0));
+                float32x4_t a1 = vaddq_f32(
+                    qw3_neon_dot16_u8_f32(vshrq_n_u8(q0, 4), xx + j + 32, &sx1),
+                    qw3_neon_dot16_u8_f32(vshrq_n_u8(q1, 4), xx + j + 48, &sx1));
+                sum += (d * (float)sc0) * vaddvq_f32(a0) - (dmin * (float)min0) * vaddvq_f32(sx0)
+                     + (d * (float)sc1) * vaddvq_f32(a1) - (dmin * (float)min1) * vaddvq_f32(sx1);
+                qs += 32;
+            }
+        }
+        y[row] = sum;
+    }
+}
+
+/* Batch multi-token NEON matmul for expert-grouped prefill: dequantizes each row ONCE for nt tokens */
+static void cpu_q4_iq4_xs_expert_multi_neon(const uint8_t *base_g, const uint8_t *base_u,
+                                            uint64_t n_in, uint64_t n_out,
+                                            const float *const *xs, uint32_t nt,
+                                            float *gates_flat, float *ups_flat) {
+    const uint64_t bpr = n_in / QW3_QK_K;
+    const uint64_t bs = 136ull;
+    const int8x16_t lut = vld1q_s8(qw3_iq4nl);
+    const uint8x16_t m0f = vdupq_n_u8(0x0f);
+    float wg[QW3_QK_K], wu[QW3_QK_K];
+    for (uint64_t row = 0; row < n_out; row++) {
+        const uint8_t *rg = base_g + row * bpr * bs;
+        const uint8_t *ru = base_u + row * bpr * bs;
+        float acc_g[64], acc_u[64];
+        for (uint32_t t = 0; t < nt; t++) { acc_g[t] = 0.0f; acc_u[t] = 0.0f; }
+        for (uint64_t b = 0; b < bpr; b++) {
+            const uint8_t *bg = rg + b * bs;
+            const uint8_t *bu = ru + b * bs;
+            const float dg = qw3_f16_to_f32(qw3_load_u16(bg));
+            const uint16_t sh_g = qw3_load_u16(bg + 2);
+            const uint8_t *sl_g = bg + 4;
+            const uint8_t *qs_g = bg + 8;
+            const float du = qw3_f16_to_f32(qw3_load_u16(bu));
+            const uint16_t sh_u = qw3_load_u16(bu + 2);
+            const uint8_t *sl_u = bu + 4;
+            const uint8_t *qs_u = bu + 8;
+            for (int ib = 0; ib < 8; ib++) {
+                const int lsg = ((sl_g[ib >> 1] >> (4 * (ib & 1))) & 0x0f) | (((sh_g >> (2 * ib)) & 0x03) << 4);
+                const float32x4_t vdlg = vdupq_n_f32(dg * (float)(lsg - 32));
+                const uint8x16_t qg = vld1q_u8(qs_g + ib * 16);
+                const int8x16_t g0 = vqtbl1q_s8(lut, vandq_u8(qg, m0f));
+                const int8x16_t g1 = vqtbl1q_s8(lut, vshrq_n_u8(qg, 4));
+                int16x8_t g0l = vmovl_s8(vget_low_s8(g0)), g0h = vmovl_s8(vget_high_s8(g0));
+                int16x8_t g1l = vmovl_s8(vget_low_s8(g1)), g1h = vmovl_s8(vget_high_s8(g1));
+                float *dg_dst = wg + ib * 32;
+                vst1q_f32(dg_dst +  0, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(g0l))), vdlg));
+                vst1q_f32(dg_dst +  4, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(g0l))), vdlg));
+                vst1q_f32(dg_dst +  8, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(g0h))), vdlg));
+                vst1q_f32(dg_dst + 12, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(g0h))), vdlg));
+                vst1q_f32(dg_dst + 16, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(g1l))), vdlg));
+                vst1q_f32(dg_dst + 20, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(g1l))), vdlg));
+                vst1q_f32(dg_dst + 24, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(g1h))), vdlg));
+                vst1q_f32(dg_dst + 28, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(g1h))), vdlg));
+
+                const int lsu = ((sl_u[ib >> 1] >> (4 * (ib & 1))) & 0x0f) | (((sh_u >> (2 * ib)) & 0x03) << 4);
+                const float32x4_t vdlu = vdupq_n_f32(du * (float)(lsu - 32));
+                const uint8x16_t qu = vld1q_u8(qs_u + ib * 16);
+                const int8x16_t u0 = vqtbl1q_s8(lut, vandq_u8(qu, m0f));
+                const int8x16_t u1 = vqtbl1q_s8(lut, vshrq_n_u8(qu, 4));
+                int16x8_t u0l = vmovl_s8(vget_low_s8(u0)), u0h = vmovl_s8(vget_high_s8(u0));
+                int16x8_t u1l = vmovl_s8(vget_low_s8(u1)), u1h = vmovl_s8(vget_high_s8(u1));
+                float *du_dst = wu + ib * 32;
+                vst1q_f32(du_dst +  0, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(u0l))), vdlu));
+                vst1q_f32(du_dst +  4, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(u0l))), vdlu));
+                vst1q_f32(du_dst +  8, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(u0h))), vdlu));
+                vst1q_f32(du_dst + 12, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(u0h))), vdlu));
+                vst1q_f32(du_dst + 16, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(u1l))), vdlu));
+                vst1q_f32(du_dst + 20, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(u1l))), vdlu));
+                vst1q_f32(du_dst + 24, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(u1h))), vdlu));
+                vst1q_f32(du_dst + 28, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(u1h))), vdlu));
+            }
+            const uint64_t bo = b * QW3_QK_K;
+            for (uint32_t t = 0; t < nt; t++) {
+                const float *xt = xs[t] + bo;
+                float32x4_t g0 = vdupq_n_f32(0.0f), g1 = vdupq_n_f32(0.0f);
+                float32x4_t u0 = vdupq_n_f32(0.0f), u1 = vdupq_n_f32(0.0f);
+                for (int k = 0; k < 256; k += 8) {
+                    float32x4_t x0 = vld1q_f32(xt + k);
+                    float32x4_t x1 = vld1q_f32(xt + k + 4);
+                    g0 = vfmaq_f32(g0, vld1q_f32(wg + k), x0);
+                    g1 = vfmaq_f32(g1, vld1q_f32(wg + k + 4), x1);
+                    u0 = vfmaq_f32(u0, vld1q_f32(wu + k), x0);
+                    u1 = vfmaq_f32(u1, vld1q_f32(wu + k + 4), x1);
+                }
+                acc_g[t] += vaddvq_f32(vaddq_f32(g0, g1));
+                acc_u[t] += vaddvq_f32(vaddq_f32(u0, u1));
+            }
+        }
+        for (uint32_t t = 0; t < nt; t++) {
+            gates_flat[(size_t)t * n_out + row] = acc_g[t];
+            ups_flat[(size_t)t * n_out + row] = acc_u[t];
+        }
+    }
+}
+
+static void cpu_q4_q4_k_expert_multi_neon(const uint8_t *base, uint64_t n_in, uint64_t n_out,
+                                          const float *hs_flat, uint32_t nt,
+                                          const float *ws, float *const *outs) {
+    const uint64_t bpr = n_in / QW3_QK_K;
+    const uint64_t bs = 144ull;
+    const uint8x16_t m0f = vdupq_n_u8(0x0f);
+    float wd[QW3_QK_K];
+    for (uint64_t row = 0; row < n_out; row++) {
+        const uint8_t *r = base + row * bpr * bs;
+        float acc[64];
+        for (uint32_t t = 0; t < nt; t++) acc[t] = 0.0f;
+        for (uint64_t b = 0; b < bpr; b++) {
+            const uint8_t *blk = r + b * bs;
+            const float d = qw3_f16_to_f32(qw3_load_u16(blk));
+            const float dmin = qw3_f16_to_f32(qw3_load_u16(blk + 2));
+            const uint8_t *scales = blk + 4;
+            const uint8_t *qs = blk + 16;
+            int sc_idx = 0;
+            for (int j = 0; j < 256; j += 64) {
+                uint8_t sc0, min0, sc1, min1;
+                cpu_scale_min_k4(sc_idx++, scales, &sc0, &min0);
+                cpu_scale_min_k4(sc_idx++, scales, &sc1, &min1);
+                const float32x4_t vdl0 = vdupq_n_f32(d * (float)sc0);
+                const float32x4_t vml0 = vdupq_n_f32(dmin * (float)min0);
+                const float32x4_t vdl1 = vdupq_n_f32(d * (float)sc1);
+                const float32x4_t vml1 = vdupq_n_f32(dmin * (float)min1);
+                const uint8x16_t q0 = vld1q_u8(qs);
+                const uint8x16_t q1 = vld1q_u8(qs + 16);
+                const uint8x16_t lo0 = vandq_u8(q0, m0f), lo1 = vandq_u8(q1, m0f);
+                const uint8x16_t hi0 = vshrq_n_u8(q0, 4), hi1 = vshrq_n_u8(q1, 4);
+                uint16x8_t u0l = vmovl_u8(vget_low_u8(lo0)), u0h = vmovl_u8(vget_high_u8(lo0));
+                uint16x8_t u1l = vmovl_u8(vget_low_u8(lo1)), u1h = vmovl_u8(vget_high_u8(lo1));
+                vst1q_f32(wd + j +  0, vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(u0l))), vdl0), vml0));
+                vst1q_f32(wd + j +  4, vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(u0l))), vdl0), vml0));
+                vst1q_f32(wd + j +  8, vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(u0h))), vdl0), vml0));
+                vst1q_f32(wd + j + 12, vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(u0h))), vdl0), vml0));
+                vst1q_f32(wd + j + 16, vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(u1l))), vdl0), vml0));
+                vst1q_f32(wd + j + 20, vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(u1l))), vdl0), vml0));
+                vst1q_f32(wd + j + 24, vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(u1h))), vdl0), vml0));
+                vst1q_f32(wd + j + 28, vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(u1h))), vdl0), vml0));
+                uint16x8_t v0l = vmovl_u8(vget_low_u8(hi0)), v0h = vmovl_u8(vget_high_u8(hi0));
+                uint16x8_t v1l = vmovl_u8(vget_low_u8(hi1)), v1h = vmovl_u8(vget_high_u8(hi1));
+                vst1q_f32(wd + j + 32, vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(v0l))), vdl1), vml1));
+                vst1q_f32(wd + j + 36, vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(v0l))), vdl1), vml1));
+                vst1q_f32(wd + j + 40, vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(v0h))), vdl1), vml1));
+                vst1q_f32(wd + j + 44, vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(v0h))), vdl1), vml1));
+                vst1q_f32(wd + j + 48, vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(v1l))), vdl1), vml1));
+                vst1q_f32(wd + j + 52, vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(v1l))), vdl1), vml1));
+                vst1q_f32(wd + j + 56, vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(v1h))), vdl1), vml1));
+                vst1q_f32(wd + j + 60, vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(v1h))), vdl1), vml1));
+                qs += 32;
+            }
+            const uint64_t bo = b * QW3_QK_K;
+            for (uint32_t t = 0; t < nt; t++) {
+                const float *ht = hs_flat + (size_t)t * n_in + bo;
+                float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+                for (int k = 0; k < 256; k += 8) {
+                    a0 = vfmaq_f32(a0, vld1q_f32(wd + k), vld1q_f32(ht + k));
+                    a1 = vfmaq_f32(a1, vld1q_f32(wd + k + 4), vld1q_f32(ht + k + 4));
+                }
+                acc[t] += vaddvq_f32(vaddq_f32(a0, a1));
+            }
+        }
+        for (uint32_t t = 0; t < nt; t++) {
+            outs[t][row] = ws[t] * acc[t];
+        }
+    }
+}
+#endif
+
+static bool cpu_q4_single_expert_matvec(const qw3_model *m, const qw3_tensor *w,
+                                        int expert, const float *x, float *y) {
+    if (!m || !w || w->ndim != 3 || !x || !y) return false;
+    const uint64_t n_in = w->dim[0];
+    const uint64_t n_out = w->dim[1];
+    const uint64_t n_expert = w->dim[2];
+    if (expert < 0 || (uint64_t)expert >= n_expert || (n_in % QW3_QK_K) != 0) return false;
+    const uint64_t bpr = n_in / QW3_QK_K;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    if (w->type == QW3_TENSOR_Q4_K) {
+        cpu_q4_q4_k_neon(tensor_data(m, w) + (uint64_t)expert * n_out * bpr * 144ull,
+                         n_in, n_out, x, y);
+        return true;
+    }
+#endif
+    if (w->type == QW3_TENSOR_IQ3_S) {
+        const uint64_t bs = sizeof(uint16_t) + 64 + 8 + 32 + 4;
+        qw3_cpu_quant_matvec_ud ud = {
+            .base = tensor_data(m, w) + (uint64_t)expert * n_out * bpr * bs,
+            .blocks_per_row = bpr, .block_size = bs, .n_in = n_in, .x = x, .y = y,
+        };
+        qw3_cpu_iq3_s_rows(&ud, 0, n_out);
+        return true;
+    }
+    if (w->type == QW3_TENSOR_IQ4_XS) {
+        const uint64_t bs = sizeof(uint16_t) + sizeof(uint16_t) + QW3_QK_K / 64 + QW3_QK_K / 2;
+        qw3_cpu_quant_matvec_ud ud = {
+            .base = tensor_data(m, w) + (uint64_t)expert * n_out * bpr * bs,
+            .blocks_per_row = bpr, .block_size = bs, .n_in = n_in, .x = x, .y = y,
+        };
+        qw3_cpu_iq4_xs_rows(&ud, 0, n_out);
+        return true;
+    }
+    if (w->type == QW3_TENSOR_Q6_K) {
+        const uint64_t bs = QW3_QK_K / 2 + QW3_QK_K / 4 + QW3_QK_K / 16 + sizeof(uint16_t);
+        qw3_cpu_quant_matvec_ud ud = {
+            .base = tensor_data(m, w) + (uint64_t)expert * n_out * bpr * bs,
+            .blocks_per_row = bpr, .block_size = bs, .n_in = n_in, .x = x, .y = y,
+        };
+        qw3_cpu_q6_k_rows(&ud, 0, n_out);
+        return true;
+    }
+    const uint64_t k_bs = cpu_quant_k_block_size(w->type);
+    if (k_bs != 0) {
+        qw3_cpu_quant_matvec_ud ud = {
+            .base = tensor_data(m, w) + (uint64_t)expert * n_out * bpr * k_bs,
+            .type = w->type, .blocks_per_row = bpr, .block_size = k_bs,
+            .n_in = n_in, .x = x, .y = y,
+        };
+        qw3_cpu_k_expert_rows(&ud, 0, n_out);
+        return true;
+    }
+    return false;
+}
+
+static bool cpu_q4_single_expert_gate_up(const qw3_model *m,
+                                         const qw3_layer_weights *lw,
+                                         int expert, const float *x,
+                                         float *gate, float *up) {
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    if (lw->ffn_gate_exps->type == QW3_TENSOR_IQ4_XS &&
+        lw->ffn_up_exps->type == QW3_TENSOR_IQ4_XS) {
+        const uint64_t n_in = lw->ffn_gate_exps->dim[0];
+        const uint64_t n_out = lw->ffn_gate_exps->dim[1];
+        const uint64_t eoff = (uint64_t)expert * n_out * (n_in / QW3_QK_K) * 136ull;
+        cpu_q4_iq4_xs_pair_neon(tensor_data(m, lw->ffn_gate_exps) + eoff,
+                                tensor_data(m, lw->ffn_up_exps) + eoff,
+                                n_in, n_out, x, gate, up);
+        return true;
+    }
+#endif
+    if (lw->ffn_gate_exps->type == QW3_TENSOR_IQ3_S &&
+        lw->ffn_up_exps->type == QW3_TENSOR_IQ3_S) {
+        const uint64_t n_in = lw->ffn_gate_exps->dim[0];
+        const uint64_t n_out = lw->ffn_gate_exps->dim[1];
+        const uint64_t bpr = n_in / QW3_QK_K;
+        const uint64_t bs = sizeof(uint16_t) + 64 + 8 + 32 + 4;
+        const uint64_t eoff = (uint64_t)expert * n_out * bpr * bs;
+        qw3_cpu_quant_matvec_pair_ud ud = {
+            .base_a = tensor_data(m, lw->ffn_gate_exps) + eoff,
+            .base_b = tensor_data(m, lw->ffn_up_exps) + eoff,
+            .blocks_per_row = bpr, .block_size = bs, .n_in = n_in,
+            .x = x, .a = gate, .b = up,
+        };
+        qw3_cpu_iq3_s_pair_rows(&ud, 0, n_out);
+        return true;
+    }
+    return cpu_q4_single_expert_matvec(m, lw->ffn_gate_exps, expert, x, gate) &&
+           cpu_q4_single_expert_matvec(m, lw->ffn_up_exps, expert, x, up);
+}
+
+typedef struct {
+    float *x_pack;
+    float *g_out;
+    float *u_out;
+    float *d_out;
+    float *w_tile;
+    size_t x_cap;
+    size_t gu_cap;
+    size_t w_cap;
+} cpu_q4_moe_worker_scratch;
+
+typedef struct {
+    const qw3_model *m;
+    const qw3_layer_weights *lw;
+    uint32_t n_tokens;
+    uint32_t n_active;
+    uint32_t n_embd;
+    uint32_t n_ff;
+    const float *x;
+    const int32_t *ids;
+    const float *weights;
+    float *slots_or_out;
+    float *out;
+    const uint32_t *exp_off;
+    const uint32_t *exp_cnt;
+    const uint32_t *exp_pairs;
+    const uint32_t *active_exps;
+    uint32_t n_active_exps;
+    uint32_t n_workers;
+    cpu_q4_moe_worker_scratch *workers;
+    uint32_t next_exp;
+    volatile int failed;
+} cpu_q4_moe_ud;
+
+static void cpu_q4_moe_decode_one(void *ptr, size_t k) {
+    cpu_q4_moe_ud *p = (cpu_q4_moe_ud *)ptr;
+    float gate[1024], up[1024];
+    if (p->n_ff > 1024u) { p->failed = 1; return; }
+    int exp_id = p->ids[k];
+    float *down = p->slots_or_out + (uint64_t)k * (uint64_t)p->n_embd;
+    if (!cpu_q4_single_expert_gate_up(p->m, p->lw, exp_id, p->x, gate, up)) {
+        p->failed = 1;
+        return;
+    }
+    for (uint32_t i = 0; i < p->n_ff; i++) gate[i] = cpu_silu(gate[i]) * up[i];
+    if (!cpu_q4_single_expert_matvec(p->m, p->lw->ffn_down_exps, exp_id, gate, down)) {
+        p->failed = 1;
+        return;
+    }
+}
+
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(__ARM_NEON))
+static void cpu_q4_dequant_iq4_xs_rows_neon(const uint8_t *base, uint64_t n_in,
+                                            uint64_t n_rows, float *dst) {
+    const uint64_t bpr = n_in / QW3_QK_K;
+    const uint64_t bs = 136ull;
+    const int8x16_t lut = vld1q_s8(qw3_iq4nl);
+    const uint8x16_t m0f = vdupq_n_u8(0x0f);
+    for (uint64_t r = 0; r < n_rows; r++) {
+        const uint8_t *src_r = base + r * bpr * bs;
+        float *out_r = dst + r * n_in;
+        for (uint64_t b = 0; b < bpr; b++) {
+            const uint8_t *blk = src_r + b * bs;
+            const float d = qw3_f16_to_f32(qw3_load_u16(blk));
+            const uint16_t sh = qw3_load_u16(blk + 2);
+            const uint8_t *sl = blk + 4;
+            const uint8_t *qs = blk + 8;
+            float *ob = out_r + b * QW3_QK_K;
+            for (int ib = 0; ib < 8; ib++) {
+                const int ls = ((sl[ib >> 1] >> (4 * (ib & 1))) & 0x0f) | (((sh >> (2 * ib)) & 0x03) << 4);
+                const float32x4_t vdl = vdupq_n_f32(d * (float)(ls - 32));
+                const uint8x16_t q = vld1q_u8(qs + ib * 16);
+                const int8x16_t q0 = vqtbl1q_s8(lut, vandq_u8(q, m0f));
+                const int8x16_t q1 = vqtbl1q_s8(lut, vshrq_n_u8(q, 4));
+                int16x8_t l0 = vmovl_s8(vget_low_s8(q0)), h0 = vmovl_s8(vget_high_s8(q0));
+                int16x8_t l1 = vmovl_s8(vget_low_s8(q1)), h1 = vmovl_s8(vget_high_s8(q1));
+                float *o = ob + ib * 32;
+                vst1q_f32(o +  0, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(l0))), vdl));
+                vst1q_f32(o +  4, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(l0))), vdl));
+                vst1q_f32(o +  8, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(h0))), vdl));
+                vst1q_f32(o + 12, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(h0))), vdl));
+                vst1q_f32(o + 16, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(l1))), vdl));
+                vst1q_f32(o + 20, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(l1))), vdl));
+                vst1q_f32(o + 24, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(h1))), vdl));
+                vst1q_f32(o + 28, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(h1))), vdl));
+            }
+        }
+    }
+}
+
+static void cpu_q4_dequant_q4_k_rows_neon(const uint8_t *base, uint64_t n_in,
+                                          uint64_t n_rows, float *dst) {
+    const uint64_t bpr = n_in / QW3_QK_K;
+    const uint64_t bs = 144ull;
+    const uint8x16_t m0f = vdupq_n_u8(0x0f);
+    for (uint64_t r = 0; r < n_rows; r++) {
+        const uint8_t *src_r = base + r * bpr * bs;
+        float *out_r = dst + r * n_in;
+        for (uint64_t b = 0; b < bpr; b++) {
+            const uint8_t *blk = src_r + b * bs;
+            const float d = qw3_f16_to_f32(qw3_load_u16(blk));
+            const float dmin = qw3_f16_to_f32(qw3_load_u16(blk + 2));
+            const uint8_t *scales = blk + 4;
+            const uint8_t *qs = blk + 16;
+            float *ob = out_r + b * QW3_QK_K;
+            int sc_idx = 0;
+            for (int j = 0; j < 256; j += 64) {
+                uint8_t sc0, min0, sc1, min1;
+                cpu_scale_min_k4(sc_idx++, scales, &sc0, &min0);
+                cpu_scale_min_k4(sc_idx++, scales, &sc1, &min1);
+                const float32x4_t vdl0 = vdupq_n_f32(d * (float)sc0);
+                const float32x4_t vml0 = vdupq_n_f32(dmin * (float)min0);
+                const float32x4_t vdl1 = vdupq_n_f32(d * (float)sc1);
+                const float32x4_t vml1 = vdupq_n_f32(dmin * (float)min1);
+                const uint8x16_t q0 = vld1q_u8(qs), q1 = vld1q_u8(qs + 16);
+                const uint8x16_t lo0 = vandq_u8(q0, m0f), lo1 = vandq_u8(q1, m0f);
+                const uint8x16_t hi0 = vshrq_n_u8(q0, 4), hi1 = vshrq_n_u8(q1, 4);
+                uint16x8_t u0l = vmovl_u8(vget_low_u8(lo0)), u0h = vmovl_u8(vget_high_u8(lo0));
+                uint16x8_t u1l = vmovl_u8(vget_low_u8(lo1)), u1h = vmovl_u8(vget_high_u8(lo1));
+                float *o = ob + j;
+                vst1q_f32(o +  0, vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(u0l))), vdl0), vml0));
+                vst1q_f32(o +  4, vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(u0l))), vdl0), vml0));
+                vst1q_f32(o +  8, vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(u0h))), vdl0), vml0));
+                vst1q_f32(o + 12, vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(u0h))), vdl0), vml0));
+                vst1q_f32(o + 16, vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(u1l))), vdl0), vml0));
+                vst1q_f32(o + 20, vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(u1l))), vdl0), vml0));
+                vst1q_f32(o + 24, vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(u1h))), vdl0), vml0));
+                vst1q_f32(o + 28, vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(u1h))), vdl0), vml0));
+                uint16x8_t v0l = vmovl_u8(vget_low_u8(hi0)), v0h = vmovl_u8(vget_high_u8(hi0));
+                uint16x8_t v1l = vmovl_u8(vget_low_u8(hi1)), v1h = vmovl_u8(vget_high_u8(hi1));
+                vst1q_f32(o + 32, vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(v0l))), vdl1), vml1));
+                vst1q_f32(o + 36, vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(v0l))), vdl1), vml1));
+                vst1q_f32(o + 40, vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(v0h))), vdl1), vml1));
+                vst1q_f32(o + 44, vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(v0h))), vdl1), vml1));
+                vst1q_f32(o + 48, vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(v1l))), vdl1), vml1));
+                vst1q_f32(o + 52, vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(v1l))), vdl1), vml1));
+                vst1q_f32(o + 56, vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(v1h))), vdl1), vml1));
+                vst1q_f32(o + 60, vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(v1h))), vdl1), vml1));
+                qs += 32;
+            }
+        }
+    }
+}
+#endif
+
+static int cpu_q4_moe_worker_ensure_scratch(cpu_q4_moe_worker_scratch *ws,
+                                            uint32_t nt, uint32_t n_embd, uint32_t n_ff) {
+    const size_t x_need = (size_t)nt * (size_t)n_embd;
+    const size_t gu_need = (size_t)nt * (size_t)n_ff;
+    const size_t w_need = 128u * (size_t)n_embd;
+    if (ws->x_cap < x_need) {
+        float *xp = (float *)realloc(ws->x_pack, x_need * sizeof(float));
+        float *dp = (float *)realloc(ws->d_out, x_need * sizeof(float));
+        if (!xp || !dp) {
+            if (xp) ws->x_pack = xp;
+            if (dp) ws->d_out = dp;
+            return 0;
+        }
+        ws->x_pack = xp;
+        ws->d_out = dp;
+        ws->x_cap = x_need;
+    }
+    if (ws->gu_cap < gu_need) {
+        float *gp = (float *)realloc(ws->g_out, gu_need * sizeof(float));
+        float *up = (float *)realloc(ws->u_out, gu_need * sizeof(float));
+        if (!gp || !up) {
+            if (gp) ws->g_out = gp;
+            if (up) ws->u_out = up;
+            return 0;
+        }
+        ws->g_out = gp;
+        ws->u_out = up;
+        ws->gu_cap = gu_need;
+    }
+    if (ws->w_cap < w_need) {
+        float *wp = (float *)realloc(ws->w_tile, w_need * sizeof(float));
+        if (!wp) return 0;
+        ws->w_tile = wp;
+        ws->w_cap = w_need;
+    }
+    return 1;
+}
+
+static void cpu_q4_moe_prefill_one_expert(cpu_q4_moe_ud *p, size_t e_idx,
+                                          cpu_q4_moe_worker_scratch *ws) {
+    const uint32_t cnt = p->exp_cnt[e_idx];
+    if (cnt == 0) return;
+    const uint32_t base_idx = p->exp_off[e_idx];
+    const int exp_id = (int)e_idx;
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(__ARM_NEON))
+    if (p->lw->ffn_gate_exps->type == QW3_TENSOR_IQ4_XS &&
+        p->lw->ffn_up_exps->type == QW3_TENSOR_IQ4_XS &&
+        p->lw->ffn_down_exps->type == QW3_TENSOR_Q4_K &&
+        p->n_ff <= 1024u) {
+        const uint64_t g_rb = (p->n_embd / QW3_QK_K) * 136ull;
+        const uint64_t d_rb = (p->n_ff / QW3_QK_K) * 144ull;
+        const uint8_t *bg = tensor_data(p->m, p->lw->ffn_gate_exps) + (uint64_t)exp_id * p->n_ff * g_rb;
+        const uint8_t *bu = tensor_data(p->m, p->lw->ffn_up_exps) + (uint64_t)exp_id * p->n_ff * g_rb;
+        const uint8_t *bd = tensor_data(p->m, p->lw->ffn_down_exps) + (uint64_t)exp_id * p->n_embd * d_rb;
+        if (cnt >= 4u) {
+            const uint32_t nt = cnt;
+            if (!cpu_q4_moe_worker_ensure_scratch(ws, nt, p->n_embd, p->n_ff)) {
+                p->failed = 1; return;
+            }
+            float *x_pack = ws->x_pack;
+            float *g_out = ws->g_out;
+            float *u_out = ws->u_out;
+            float *d_out = ws->d_out;
+            float *w_tile = ws->w_tile;
+            for (uint32_t j = 0; j < nt; j++) {
+                uint32_t pair = p->exp_pairs[base_idx + j];
+                uint32_t tok = pair / p->n_active;
+                memcpy(x_pack + (size_t)j * p->n_embd,
+                       p->x + (uint64_t)tok * p->n_embd,
+                       (size_t)p->n_embd * sizeof(float));
+            }
+            for (uint32_t r0 = 0; r0 < p->n_ff; r0 += 64u) {
+                uint32_t nr = p->n_ff - r0; if (nr > 64u) nr = 64u;
+                cpu_q4_dequant_iq4_xs_rows_neon(bg + (uint64_t)r0 * g_rb, p->n_embd, nr, w_tile);
+                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                            (int)nt, (int)nr, (int)p->n_embd, 1.0f,
+                            x_pack, (int)p->n_embd, w_tile, (int)p->n_embd,
+                            0.0f, g_out + r0, (int)p->n_ff);
+                cpu_q4_dequant_iq4_xs_rows_neon(bu + (uint64_t)r0 * g_rb, p->n_embd, nr, w_tile);
+                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                            (int)nt, (int)nr, (int)p->n_embd, 1.0f,
+                            x_pack, (int)p->n_embd, w_tile, (int)p->n_embd,
+                            0.0f, u_out + r0, (int)p->n_ff);
+            }
+            for (uint32_t j = 0; j < nt; j++) {
+                uint32_t pair = p->exp_pairs[base_idx + j];
+                float wk = p->weights[pair];
+                float *gj = g_out + (size_t)j * p->n_ff;
+                const float *uj = u_out + (size_t)j * p->n_ff;
+                for (uint32_t i = 0; i < p->n_ff; i++) gj[i] = cpu_silu(gj[i]) * uj[i] * wk;
+            }
+            for (uint32_t r0 = 0; r0 < p->n_embd; r0 += 128u) {
+                uint32_t nr = p->n_embd - r0; if (nr > 128u) nr = 128u;
+                cpu_q4_dequant_q4_k_rows_neon(bd + (uint64_t)r0 * d_rb, p->n_ff, nr, w_tile);
+                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                            (int)nt, (int)nr, (int)p->n_ff, 1.0f,
+                            g_out, (int)p->n_ff, w_tile, (int)p->n_ff,
+                            0.0f, d_out + r0, (int)p->n_embd);
+            }
+            for (uint32_t j = 0; j < nt; j++) {
+                uint32_t pair = p->exp_pairs[base_idx + j];
+                memcpy(p->slots_or_out + (uint64_t)pair * p->n_embd,
+                       d_out + (size_t)j * p->n_embd,
+                       (size_t)p->n_embd * sizeof(float));
+            }
+            return;
+        }
+        const float *xs[4]; float *outs[4]; float ws_arr[4];
+        float gates_buf[4 * 1024], ups_buf[4 * 1024];
+        for (uint32_t j = 0; j < cnt; j++) {
+            uint32_t pair = p->exp_pairs[base_idx + j];
+            xs[j] = p->x + (uint64_t)(pair / p->n_active) * p->n_embd;
+            outs[j] = p->slots_or_out + (uint64_t)pair * p->n_embd;
+            ws_arr[j] = p->weights[pair];
+        }
+        cpu_q4_iq4_xs_expert_multi_neon(bg, bu, p->n_embd, p->n_ff, xs, cnt, gates_buf, ups_buf);
+        for (size_t i = 0; i < (size_t)cnt * p->n_ff; i++) gates_buf[i] = cpu_silu(gates_buf[i]) * ups_buf[i];
+        cpu_q4_q4_k_expert_multi_neon(bd, p->n_ff, p->n_embd, gates_buf, cnt, ws_arr, outs);
+        return;
+    }
+#endif
+    (void)ws;
+    float gate[1024], up[1024], down[4096];
+    if (p->n_ff > 1024u || p->n_embd > 4096u) { p->failed = 1; return; }
+    for (uint32_t j = 0; j < cnt; j++) {
+        uint32_t pair = p->exp_pairs[base_idx + j];
+        uint32_t tok = pair / p->n_active;
+        const float *xt = p->x + (uint64_t)tok * (uint64_t)p->n_embd;
+        float wk = p->weights[pair];
+        float *dst = p->slots_or_out + (uint64_t)pair * (uint64_t)p->n_embd;
+        if (!cpu_q4_single_expert_gate_up(p->m, p->lw, exp_id, xt, gate, up)) {
+            p->failed = 1;
+            return;
+        }
+        for (uint32_t i = 0; i < p->n_ff; i++) gate[i] = cpu_silu(gate[i]) * up[i];
+        if (!cpu_q4_single_expert_matvec(p->m, p->lw->ffn_down_exps, exp_id, gate, down)) {
+            p->failed = 1;
+            return;
+        }
+        for (uint32_t i = 0; i < p->n_embd; i++) dst[i] = wk * down[i];
+    }
+}
+
+static void cpu_q4_moe_prefill_worker(void *ptr, size_t w_idx) {
+    cpu_q4_moe_ud *p = (cpu_q4_moe_ud *)ptr;
+    cpu_q4_moe_worker_scratch *ws = &p->workers[w_idx];
+    for (;;) {
+        if (p->failed) return;
+        uint32_t idx = __atomic_fetch_add(&p->next_exp, 1u, __ATOMIC_RELAXED);
+        if (idx >= p->n_active_exps) break;
+        cpu_q4_moe_prefill_one_expert(p, p->active_exps[idx], ws);
+    }
+}
+
+static void cpu_q4_moe_reduce_worker(void *ptr, size_t w_idx) {
+    cpu_q4_moe_ud *p = (cpu_q4_moe_ud *)ptr;
+    const uint32_t t0 = (uint32_t)(((uint64_t)w_idx * p->n_tokens) / p->n_workers);
+    const uint32_t t1 = (uint32_t)(((uint64_t)(w_idx + 1u) * p->n_tokens) / p->n_workers);
+    const uint32_t n_embd = p->n_embd;
+    const uint32_t n_active = p->n_active;
+    for (uint32_t t = t0; t < t1; t++) {
+        float *ot = p->out + (size_t)t * (size_t)n_embd;
+        const float *s0 = p->slots_or_out + (size_t)(t * n_active) * (size_t)n_embd;
+#if defined(__ARM_NEON)
+        uint32_t i = 0;
+        if (n_active == 8u) {
+            const float *s1 = s0 + (size_t)n_embd;
+            const float *s2 = s0 + (size_t)n_embd * 2u;
+            const float *s3 = s0 + (size_t)n_embd * 3u;
+            const float *s4 = s0 + (size_t)n_embd * 4u;
+            const float *s5 = s0 + (size_t)n_embd * 5u;
+            const float *s6 = s0 + (size_t)n_embd * 6u;
+            const float *s7 = s0 + (size_t)n_embd * 7u;
+            for (; i + 16u <= n_embd; i += 16u) {
+                float32x4_t a0 = vaddq_f32(vaddq_f32(vld1q_f32(s0 + i), vld1q_f32(s1 + i)),
+                                           vaddq_f32(vld1q_f32(s2 + i), vld1q_f32(s3 + i)));
+                float32x4_t b0 = vaddq_f32(vaddq_f32(vld1q_f32(s4 + i), vld1q_f32(s5 + i)),
+                                           vaddq_f32(vld1q_f32(s6 + i), vld1q_f32(s7 + i)));
+                vst1q_f32(ot + i, vaddq_f32(a0, b0));
+
+                float32x4_t a1 = vaddq_f32(vaddq_f32(vld1q_f32(s0 + i + 4), vld1q_f32(s1 + i + 4)),
+                                           vaddq_f32(vld1q_f32(s2 + i + 4), vld1q_f32(s3 + i + 4)));
+                float32x4_t b1 = vaddq_f32(vaddq_f32(vld1q_f32(s4 + i + 4), vld1q_f32(s5 + i + 4)),
+                                           vaddq_f32(vld1q_f32(s6 + i + 4), vld1q_f32(s7 + i + 4)));
+                vst1q_f32(ot + i + 4, vaddq_f32(a1, b1));
+
+                float32x4_t a2 = vaddq_f32(vaddq_f32(vld1q_f32(s0 + i + 8), vld1q_f32(s1 + i + 8)),
+                                           vaddq_f32(vld1q_f32(s2 + i + 8), vld1q_f32(s3 + i + 8)));
+                float32x4_t b2 = vaddq_f32(vaddq_f32(vld1q_f32(s4 + i + 8), vld1q_f32(s5 + i + 8)),
+                                           vaddq_f32(vld1q_f32(s6 + i + 8), vld1q_f32(s7 + i + 8)));
+                vst1q_f32(ot + i + 8, vaddq_f32(a2, b2));
+
+                float32x4_t a3 = vaddq_f32(vaddq_f32(vld1q_f32(s0 + i + 12), vld1q_f32(s1 + i + 12)),
+                                           vaddq_f32(vld1q_f32(s2 + i + 12), vld1q_f32(s3 + i + 12)));
+                float32x4_t b3 = vaddq_f32(vaddq_f32(vld1q_f32(s4 + i + 12), vld1q_f32(s5 + i + 12)),
+                                           vaddq_f32(vld1q_f32(s6 + i + 12), vld1q_f32(s7 + i + 12)));
+                vst1q_f32(ot + i + 12, vaddq_f32(a3, b3));
+            }
+        }
+        if (i < n_embd) {
+            memcpy(ot + i, s0 + i, (size_t)(n_embd - i) * sizeof(float));
+            for (uint32_t k = 1; k < n_active; k++) {
+                const float *sk = s0 + (size_t)k * (size_t)n_embd;
+                uint32_t j = i;
+                for (; j + 4u <= n_embd; j += 4u) {
+                    vst1q_f32(ot + j, vaddq_f32(vld1q_f32(ot + j), vld1q_f32(sk + j)));
+                }
+                for (; j < n_embd; j++) ot[j] += sk[j];
+            }
+        }
+#else
+        memcpy(ot, s0, (size_t)n_embd * sizeof(float));
+        for (uint32_t k = 1; k < n_active; k++) {
+            const float *sk = s0 + (size_t)k * (size_t)n_embd;
+            for (uint32_t i = 0; i < n_embd; i++) ot[i] += sk[i];
+        }
+#endif
+    }
+}
+
+static pthread_mutex_t g_q4_cpu_moe_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t *g_q4_cpu_moe_pairs;
+static size_t g_q4_cpu_moe_pairs_cap;
+static float *g_q4_cpu_moe_slots;
+static size_t g_q4_cpu_moe_slots_cap;
+static cpu_q4_moe_worker_scratch g_q4_cpu_moe_workers[QW3_CPU_MAX_THREADS];
+
+static int cpu_qwen4_routed_moe_batch(const qw3_model *m,
+                                      const qw3_layer_weights *lw,
+                                      uint32_t n_tokens, uint32_t n_active,
+                                      uint32_t n_embd, uint32_t n_ff,
+                                      const float *x_in, const int32_t *ids,
+                                      const float *weights, float *out) {
+    if (n_tokens == 1u) {
+        float slots[8 * 4096];
+        if (n_active > 8u || n_embd > 4096u) return 0;
+        cpu_q4_moe_ud ud = {
+            .m = m, .lw = lw, .n_tokens = 1u, .n_active = n_active,
+            .n_embd = n_embd, .n_ff = n_ff,
+            .x = x_in, .ids = ids, .weights = weights, .slots_or_out = slots, .failed = 0,
+        };
+#ifdef __APPLE__
+        dispatch_apply_f(n_active, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
+                         &ud, cpu_q4_moe_decode_one);
+#else
+        for (uint32_t k = 0; k < n_active; k++) cpu_q4_moe_decode_one(&ud, k);
+#endif
+        if (ud.failed) return 0;
+        memset(out, 0, (size_t)n_embd * sizeof(float));
+        for (uint32_t k = 0; k < n_active; k++) {
+            const float wk = weights[k];
+            const float *dk = slots + (size_t)k * (size_t)n_embd;
+            for (uint32_t i = 0; i < n_embd; i++) out[i] += wk * dk[i];
+        }
+        return 1;
+    }
+    const uint32_t n_pairs = n_tokens * n_active;
+    uint32_t exp_cnt[256] = {0}, exp_off[256] = {0}, exp_cur[256] = {0};
+    for (uint32_t p = 0; p < n_pairs; p++) {
+        int e = ids[p];
+        if (e >= 0 && e < 256) exp_cnt[e]++;
+    }
+    uint32_t acc = 0;
+    uint32_t active_exps[256];
+    uint32_t n_active_exps = 0;
+    for (int e = 0; e < 256; e++) {
+        exp_off[e] = acc;
+        exp_cur[e] = acc;
+        acc += exp_cnt[e];
+        if (exp_cnt[e] > 0) active_exps[n_active_exps++] = (uint32_t)e;
+    }
+    /* Sort active experts descending by token count (LPT scheduling) to minimize tail imbalance. */
+    for (uint32_t i = 1; i < n_active_exps; i++) {
+        uint32_t key = active_exps[i];
+        uint32_t kc = exp_cnt[key];
+        uint32_t j = i;
+        while (j > 0 && exp_cnt[active_exps[j - 1u]] < kc) {
+            active_exps[j] = active_exps[j - 1u];
+            j--;
+        }
+        active_exps[j] = key;
+    }
+
+    pthread_mutex_lock(&g_q4_cpu_moe_mu);
+    if (g_q4_cpu_moe_pairs_cap < (size_t)n_pairs) {
+        uint32_t *np = (uint32_t *)realloc(g_q4_cpu_moe_pairs, (size_t)n_pairs * sizeof(uint32_t));
+        if (!np) { pthread_mutex_unlock(&g_q4_cpu_moe_mu); return 0; }
+        g_q4_cpu_moe_pairs = np;
+        g_q4_cpu_moe_pairs_cap = (size_t)n_pairs;
+    }
+    const size_t slots_need = (size_t)n_pairs * (size_t)n_embd;
+    if (g_q4_cpu_moe_slots_cap < slots_need) {
+        float *ns = (float *)realloc(g_q4_cpu_moe_slots, slots_need * sizeof(float));
+        if (!ns) { pthread_mutex_unlock(&g_q4_cpu_moe_mu); return 0; }
+        g_q4_cpu_moe_slots = ns;
+        g_q4_cpu_moe_slots_cap = slots_need;
+    }
+    uint32_t *exp_pairs = g_q4_cpu_moe_pairs;
+    float *down_slots = g_q4_cpu_moe_slots;
+    for (uint32_t p = 0; p < n_pairs; p++) {
+        int e = ids[p];
+        if (e >= 0 && e < 256) exp_pairs[exp_cur[e]++] = p;
+    }
+
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    uint32_t n_workers = (ncpu > 0) ? (uint32_t)ncpu : 8u;
+    if (n_workers > QW3_CPU_MAX_THREADS) n_workers = QW3_CPU_MAX_THREADS;
+    if (n_workers > n_active_exps && n_active_exps > 0u) n_workers = n_active_exps;
+    if (n_workers == 0u) n_workers = 1u;
+
+    cpu_q4_moe_ud ud = {
+        .m = m, .lw = lw, .n_tokens = n_tokens, .n_active = n_active,
+        .n_embd = n_embd, .n_ff = n_ff,
+        .x = x_in, .ids = ids, .weights = weights,
+        .slots_or_out = down_slots, .out = out,
+        .exp_off = exp_off, .exp_cnt = exp_cnt, .exp_pairs = exp_pairs,
+        .active_exps = active_exps, .n_active_exps = n_active_exps,
+        .n_workers = n_workers, .workers = g_q4_cpu_moe_workers,
+        .next_exp = 0u, .failed = 0,
+    };
+#ifdef __APPLE__
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+    if (n_active_exps > 0u) {
+        dispatch_apply_f(n_workers, q, &ud, cpu_q4_moe_prefill_worker);
+    }
+    if (!ud.failed) {
+        uint32_t r_workers = (ncpu > 0) ? (uint32_t)ncpu : 8u;
+        if (r_workers > 8u) r_workers = 8u;
+        if (r_workers > n_tokens) r_workers = n_tokens;
+        ud.n_workers = r_workers;
+        dispatch_apply_f(r_workers, q, &ud, cpu_q4_moe_reduce_worker);
+    }
+#else
+    ud.n_workers = 1u;
+    if (n_active_exps > 0u) cpu_q4_moe_prefill_worker(&ud, 0);
+    if (!ud.failed) cpu_q4_moe_reduce_worker(&ud, 0);
+#endif
+    const int ok = !ud.failed;
+    pthread_mutex_unlock(&g_q4_cpu_moe_mu);
+    return ok;
+}
+
+static int qw3_q4_session_fits_metal(const qw3_session *s, int is_prefill) {
+    const uint64_t rec_ws = qw3_metal_recommended_working_set_bytes();
+    if (rec_ws == 0) return 1;
+    const qw3_model_spec *spec = s->engine->model.spec;
+    qw3_metal_state_info st = {0};
+    uint64_t kv_elem = 2ull;
+    if (s->metal && qw3_metal_session_get_state_info(s->metal, &st)) {
+        kv_elem = (st.kv_type == 1u) ? 2ull : (st.kv_type == 2u ? 1ull : 4ull);
+    }
+    const uint64_t kv_bytes = (uint64_t)s->kv.n_full_layers * (uint64_t)s->ctx_size *
+                              2ull * (uint64_t)spec->n_head_kv * (uint64_t)spec->n_head_dim * kv_elem;
+    const uint64_t dn_bytes = (uint64_t)s->dn.n_linear_layers * (uint64_t)spec->n_linear_v_heads *
+                              (uint64_t)spec->n_linear_head_dim * (uint64_t)spec->n_linear_head_dim * 4ull;
+    const uint64_t scratch_bytes = is_prefill
+        ? (450ull * 1024ull * 1024ull)
+        : (64ull * 1024ull * 1024ull);
+    return (s->engine->q4_gpu_mapped_bytes + kv_bytes + dn_bytes + scratch_bytes) <= rec_ws;
+}
+
+static int
+qw3_metal_session_eval_qwen4_token(qw3_session *s, int token,
+                                   char *err, size_t errlen,
+                                   int logits_mode) {
+    if (!s || !s->engine || !s->metal) return -1;
+    if (err && errlen) err[0] = '\0';
+    qw3_engine *e = s->engine;
+    const qw3_model *m = &e->model;
+    const qw3_weights *w = &e->weights;
+    const qw3_model_spec *spec = m->spec;
+    if (!spec || !m->qwen4.active) return -1;
+    if (qw3_session_uses_partial_metal(s)) {
+        if (err && errlen) {
+            snprintf(err, errlen,
+                     "Qwen4-Exp Metal requires full %d-layer offload; use --cpu",
+                     spec->n_layer);
+        }
+        return -1;
+    }
+    if (token < 0 || token >= spec->n_vocab) {
+        if (err && errlen) snprintf(err, errlen, "token %d is outside vocab", token);
+        return -1;
+    }
+    if (s->kv.pos >= s->ctx_size) {
+        if (err && errlen) snprintf(err, errlen, "context is full");
+        return -1;
+    }
+
+    const uint32_t n_embd = (uint32_t)spec->n_embd;
+    const uint32_t hc = (uint32_t)m->qwen4.hc_count;
+    const uint32_t hc_lr = (uint32_t)m->qwen4.hc_low_rank;
+    const uint32_t ple_dil = (uint32_t)(m->qwen4.ple_ngram_size > 0 ? m->qwen4.ple_ngram_size : 1);
+    const uint32_t ple_hist = (m->qwen4.ple_layer >= 0 && m->qwen4.ple_conv_kernel > 1) ?
+        (uint32_t)(m->qwen4.ple_conv_kernel - 1) * ple_dil : 0u;
+    const float eps = m->meta.rms_eps;
+    const float rope_theta = m->meta.rope_freq_base;
+
+    const uint32_t n_qkv = (uint32_t)spec_tensor_linear_qkv(spec);
+    const uint32_t inner_n = (uint32_t)spec->n_linear_inner;
+    const uint32_t v_heads = (uint32_t)spec->n_linear_v_heads;
+    const uint32_t qk_heads = (uint32_t)spec->n_linear_qk_heads;
+    const uint32_t lin_dim = (uint32_t)spec->n_linear_head_dim;
+    const uint32_t qg_n = (uint32_t)spec_tensor_cols_qg(spec);
+    const uint32_t q_n = (uint32_t)(spec->n_head * spec->n_head_dim);
+    const uint32_t kv_n = (uint32_t)spec_tensor_cols_kv(spec);
+    /* Fused ssm_beta_alpha layout: [beta(v_heads), alpha(v_heads)] */
+    const uint32_t beta_offset = n_qkv + inner_n;
+    const uint32_t alpha_offset = beta_offset + v_heads;
+
+    float *emb = qw3_xmalloc((size_t)n_embd * sizeof(float));
+    float *ple_emb = (m->qwen4.ple_layer >= 0) ?
+        qw3_xmalloc((size_t)(m->qwen4.ple_n_heads * m->qwen4.ple_head_dim) * sizeof(float)) : NULL;
+    int prev_tmp[16];
+    const int prev_len = s->q4.ple_prev_len;
+    if (prev_len > 0 && prev_len <= 16) {
+        memcpy(prev_tmp, s->q4.ple_prev_tokens, (size_t)prev_len * sizeof(int));
+    }
+
+    const int q4_prof = getenv("QW3_Q4_PROFILE") ? atoi(getenv("QW3_Q4_PROFILE")) : 0;
+    const double t_prof0 = q4_prof ? qw3_now_sec() : 0.0;
+    int ok = tensor_read_dense_row(m, w->token_embd, (uint64_t)token, emb);
+    if (ok && ple_emb) {
+        ok = cpu_qwen4_ple_lookup(m, w, prev_tmp, prev_len, token, ple_emb);
+    }
+    const double t_prof_ple = q4_prof ? qw3_now_sec() : 0.0;
+    if (!ok) {
+        if (err && errlen) snprintf(err, errlen, "Qwen4-Exp CPU embedding/PLE lookup failed");
+        free(ple_emb);
+        free(emb);
+        return -1;
+    }
+
+    ok = qw3_metal_session_q4_prepare(s->metal, 1u, n_embd, hc, hc_lr, ple_hist, 0u) &&
+         qw3_metal_begin_commands() &&
+         qw3_metal_session_q4_hc_init_from_host(s->metal, emb, 1u, n_embd, hc);
+
+    int full_slot = 0;
+    int linear_slot = 0;
+    int fail_layer = -1;
+    const char *flush_env = getenv("QW3_Q4_FLUSH_EVERY");
+    const int flush_every = flush_env ? atoi(flush_env)
+        : (qw3_q4_session_fits_metal(s, 0) ? 0 : 20);
+    const int use_sync_chunk = getenv("QW3_Q4_ASYNC_CHUNK") == NULL;
+    const int cpu_moe_start = e->q4_cpu_moe_start_layer;
+    double cpu_moe_wait_ms = 0.0;
+    double cpu_moe_calc_ms = 0.0;
+    int attn_norm_ready = 0;
+    for (int il = 0; ok && il < spec->n_layer; il++) {
+        fail_layer = il;
+        const qw3_layer_weights *lw = &w->layer[il];
+        if (m->qwen4.ple_layer == il && ple_emb) {
+            ok = qw3_metal_session_q4_ple_layer(
+                s->metal, ple_emb,
+                lw->ple_key->offset, lw->ple_value->offset,
+                lw->ple_norm_key->offset, lw->ple_norm_query->offset,
+                lw->ple_norm_conv->offset, lw->ple_conv1d->offset,
+                1u, n_embd, hc,
+                (uint32_t)m->qwen4.ple_conv_kernel,
+                ple_dil, eps);
+            attn_norm_ready = 0;
+        }
+        if (ok) {
+            if (attn_norm_ready) {
+                ok = qw3_metal_session_q4_hc_mix_prenormed(
+                    s->metal,
+                    lw->hc_attn_down_inject ? lw->hc_attn_down_inject->offset : 0ull,
+                    lw->hc_attn_down ? lw->hc_attn_down->offset : 0ull,
+                    lw->hc_attn_inject ? lw->hc_attn_inject->offset : 0ull,
+                    lw->hc_attn_up->offset,
+                    lw->hc_attn_down_inject != NULL, 1,
+                    1u, n_embd, hc, hc_lr, eps, 0);
+                attn_norm_ready = 0;
+            } else {
+                ok = qw3_metal_session_q4_hc_mix(
+                    s->metal, lw->hc_attn_norm->offset,
+                    lw->hc_attn_down_inject ? lw->hc_attn_down_inject->offset : 0ull,
+                    lw->hc_attn_down ? lw->hc_attn_down->offset : 0ull,
+                    lw->hc_attn_inject ? lw->hc_attn_inject->offset : 0ull,
+                    lw->hc_attn_up->offset,
+                    lw->hc_attn_down_inject != NULL, 1,
+                    1u, n_embd, hc, hc_lr, eps, 0);
+            }
+        }
+        if (ok && qw3_spec_layer_is_full_attention(spec, (uint32_t)il)) {
+            const uint32_t kpool = (uint32_t)m->qwen4.indexer_compress_ratio;
+            const uint32_t idx_dim = (uint32_t)m->qwen4.indexer_key_length;
+            const uint32_t idx_qh = (uint32_t)m->qwen4.indexer_head_count;
+            const uint32_t budget_blocks = (kpool > 1u && m->qwen4.indexer_top_k > 0) ?
+                ((uint32_t)m->qwen4.indexer_top_k / kpool) : 0u;
+            const int use_qsa = (kpool > 1u && idx_dim > 0u && idx_qh > 0u &&
+                                 budget_blocks > 0u && lw->indexer_k_proj &&
+                                 lw->indexer_q_proj && lw->indexer_k_norm &&
+                                 lw->indexer_q_norm);
+            if (use_qsa) {
+                ok = qw3_metal_session_q4_qsa_update_kpool(
+                    s->metal, lw->indexer_k_proj->offset,
+                    lw->indexer_k_norm->offset, (uint32_t)full_slot,
+                    (uint32_t)s->kv.n_full_layers, (uint32_t)s->kv.pos,
+                    1u, n_embd, kpool, idx_dim, (uint32_t)spec->rope_dim,
+                    rope_theta, eps, 0);
+            }
+            if (ok) {
+                ok = qw3_metal_session_gqa_project_cache(
+                     s->metal, lw->attn_q_proj->offset,
+                     lw->attn_k_proj->offset, lw->attn_v_proj->offset,
+                     lw->attn_q_norm->offset, lw->attn_k_norm->offset,
+                     qg_n, q_n, kv_n,
+                     (uint32_t)spec->n_head, (uint32_t)spec->n_head_kv,
+                     (uint32_t)spec->n_head_dim, (uint32_t)spec->rope_dim,
+                     (uint32_t)full_slot, (uint32_t)s->kv.pos,
+                     rope_theta, eps, NULL, NULL, NULL, NULL);
+            }
+            if (ok && use_qsa && (((uint32_t)s->kv.pos + 1u) / kpool) > budget_blocks) {
+                ok = qw3_metal_session_q4_qsa_sparse_attend(
+                         s->metal, lw->indexer_q_proj->offset,
+                         lw->indexer_q_norm->offset, (uint32_t)full_slot,
+                         (uint32_t)s->kv.pos, 1u, n_embd,
+                         (uint32_t)spec->n_head, (uint32_t)spec->n_head_kv,
+                         (uint32_t)spec->n_head_dim, kpool, idx_qh, idx_dim,
+                         budget_blocks, (uint32_t)spec->rope_dim,
+                         rope_theta, eps, 0, 0u, 0u, 0u, 0u) &&
+                     qw3_metal_session_matvec_q8_0_inner_to_x1(
+                         s->metal, lw->attn_o_proj->offset, q_n, n_embd, NULL);
+            } else if (ok && s->kv.pos == 0) {
+                ok = qw3_metal_session_gqa_single_attn_out(
+                    s->metal, lw->attn_o_proj->offset,
+                    (uint32_t)spec->n_head, (uint32_t)spec->n_head_kv,
+                    (uint32_t)spec->n_head_dim, n_embd, NULL);
+            } else if (ok) {
+                ok = qw3_metal_session_gqa_cached_attn_out(
+                    s->metal, lw->attn_o_proj->offset,
+                    (uint32_t)(s->kv.pos + 1), (uint32_t)full_slot,
+                    (uint32_t)spec->n_head, (uint32_t)spec->n_head_kv,
+                    (uint32_t)spec->n_head_dim, n_embd, NULL);
+            }
+            full_slot++;
+        } else if (ok) {
+            if (lw->linear_qkv_gate) {
+                ok = qw3_metal_session_matvec_q8_0_x1_to_scratch(
+                    s->metal, lw->linear_qkv_gate->offset,
+                    n_embd, n_qkv + inner_n, 0u, NULL);
+            } else {
+                ok = qw3_metal_session_matvec_q8_0_x1_to_scratch(
+                         s->metal, lw->linear_qkv_proj->offset,
+                         n_embd, n_qkv, 0u, NULL) &&
+                     qw3_metal_session_matvec_q8_0_x1_to_scratch(
+                         s->metal, lw->linear_gate_proj->offset,
+                         n_embd, inner_n, n_qkv, NULL);
+            }
+            if (ok) {
+                if (lw->linear_ssm_beta_alpha) {
+                    if (lw->linear_ssm_beta_alpha->type == QW3_TENSOR_Q8_0) {
+                        ok = qw3_metal_session_matvec_q8_0_x1_to_scratch(
+                            s->metal, lw->linear_ssm_beta_alpha->offset,
+                            n_embd, 2u * v_heads, beta_offset, NULL);
+                    } else if (lw->linear_ssm_beta_alpha->type == QW3_TENSOR_F32) {
+                        ok = qw3_metal_session_matvec_f32_x1_to_scratch(
+                            s->metal, lw->linear_ssm_beta_alpha->offset,
+                            n_embd, 2u * v_heads, beta_offset, NULL);
+                    } else {
+                        ok = 0;
+                    }
+                } else {
+                    ok = qw3_metal_session_matvec_f32_pair_x1_to_scratch(
+                        s->metal, lw->linear_ssm_alpha->offset,
+                        lw->linear_ssm_beta->offset, n_embd, v_heads,
+                        alpha_offset, beta_offset);
+                }
+            }
+            ok = ok &&
+                 qw3_metal_session_conv1d_step_from_scratch(
+                     s->metal, lw->linear_conv_weight->offset,
+                     (uint32_t)linear_slot, n_qkv, NULL, NULL) &&
+                 qw3_metal_session_l2norm_qk_from_conv(
+                     s->metal, qk_heads, lin_dim, eps, NULL, NULL) &&
+                 qw3_metal_session_deltanet_tiled_gdn_sigmoid_from_scratch(
+                     s->metal, lw->linear_ssm_dt_bias->offset,
+                     lw->linear_ssm_a->offset, lw->linear_ssm_norm->offset,
+                     n_qkv, alpha_offset, beta_offset, (uint32_t)linear_slot,
+                     qk_heads, v_heads, lin_dim, eps) &&
+                 qw3_metal_session_matvec_q8_0_inner_to_x1(
+                     s->metal, lw->linear_ssm_out->offset,
+                     inner_n, n_embd, NULL);
+            linear_slot++;
+        }
+        if (ok && q4_prof >= 2 && il == 0) {
+            double t0 = qw3_now_sec(); qw3_metal_synchronize(); qw3_metal_begin_commands();
+            fprintf(stderr, "\n  L0.after_attn=%.2fms", (qw3_now_sec() - t0) * 1000.0);
+        }
+        /* Fused combine attention output (in obj.x1) into res_hc + FFN grouped RMSNorm */
+        const uint32_t sh_scalar_off = (uint32_t)spec->n_ff_shared * 2u;
+        ok = ok &&
+             qw3_metal_session_q4_hc_combine_norm(
+                 s->metal, lw->hc_ffn_norm->offset, 1u, n_embd, hc, eps, 0) &&
+             qw3_metal_session_q4_hc_mix_prenormed(
+                 s->metal,
+                 lw->hc_ffn_down_inject ? lw->hc_ffn_down_inject->offset : 0ull,
+                 lw->hc_ffn_down ? lw->hc_ffn_down->offset : 0ull,
+                 lw->hc_ffn_inject ? lw->hc_ffn_inject->offset : 0ull,
+                 lw->hc_ffn_up->offset,
+                 lw->hc_ffn_down_inject != NULL, 1,
+                 1u, n_embd, hc, hc_lr, eps, 0);
+        if (ok && q4_prof >= 2 && il == 0) {
+            double t0 = qw3_now_sec(); qw3_metal_synchronize(); qw3_metal_begin_commands();
+            fprintf(stderr, " L0.hc_ffn=%.2fms", (qw3_now_sec() - t0) * 1000.0);
+        }
+        const int next_has_ple = (il + 1 < spec->n_layer && m->qwen4.ple_layer == il + 1 && ple_emb != NULL);
+        const int fuse_next_norm = (il + 1 < spec->n_layer) ? !next_has_ple
+            : (logits_mode != QW3_METAL_LOGITS_DEFER);
+        const uint64_t next_norm_off = (il + 1 < spec->n_layer)
+            ? w->layer[il + 1].hc_attn_norm->offset
+            : w->output_hc_norm->offset;
+        if (ok && il >= cpu_moe_start) {
+            float cpu_x1[4096], cpu_out[4096], cpu_w[8];
+            int32_t cpu_ids[8];
+            const double t_cm0 = q4_prof ? qw3_now_sec() : 0.0;
+            ok = (n_embd <= 4096u) &&
+                 qw3_metal_session_matvec_f32_x1_to_scratch(
+                     s->metal, lw->ffn_gate_inp->offset,
+                     n_embd, (uint32_t)spec->n_expert, 0u, NULL) &&
+                 qw3_metal_session_q4_read_moe_inputs(
+                     s->metal, 1u, n_embd, (uint32_t)spec->n_expert_used,
+                     0u, 0u, cpu_x1, cpu_ids, cpu_w);
+            const double t_cm1 = q4_prof ? qw3_now_sec() : 0.0;
+            /* Overlap GPU shared expert (CB2) asynchronously with CPU routed MoE. */
+            if (ok) {
+                ok = qw3_metal_begin_commands() &&
+                     qw3_metal_session_q4_zero_x0(s->metal, 1u, n_embd, 0) &&
+                     qw3_metal_session_shared_gate_up_silu_x1_to_inner(
+                         s->metal, lw->ffn_gate_shared->offset,
+                         lw->ffn_up_shared->offset, lw->ffn_gate_inp_shexp->offset,
+                         n_embd, (uint32_t)spec->n_ff_shared, sh_scalar_off) &&
+                     qw3_metal_session_matvec_q8_0_inner_scale_add_x0(
+                         s->metal, lw->ffn_down_shared->offset,
+                         (uint32_t)spec->n_ff_shared, n_embd, sh_scalar_off) &&
+                     qw3_metal_flush_commands();
+            }
+            if (ok) {
+                ok = cpu_qwen4_routed_moe_batch(
+                         m, lw, 1u, (uint32_t)spec->n_expert_used,
+                         n_embd, (uint32_t)spec->n_ff_expert,
+                         cpu_x1, cpu_ids, cpu_w, cpu_out);
+            }
+            const double t_cm2 = q4_prof ? qw3_now_sec() : 0.0;
+            if (ok) {
+                ok = qw3_metal_session_q4_add_moe_output(
+                         s->metal, 1u, n_embd, cpu_out) &&
+                     (fuse_next_norm
+                         ? qw3_metal_session_q4_hc_combine_norm(
+                               s->metal, next_norm_off, 1u, n_embd, hc, eps, 1)
+                         : qw3_metal_session_q4_hc_combine(s->metal, 1u, n_embd, hc, 1));
+                if (ok) attn_norm_ready = fuse_next_norm;
+            }
+            if (q4_prof) {
+                cpu_moe_wait_ms += (t_cm1 - t_cm0) * 1000.0;
+                cpu_moe_calc_ms += (t_cm2 - t_cm1) * 1000.0;
+            }
+        } else {
+            ok = ok &&
+                 qw3_metal_session_matvec_f32_x1_to_scratch(
+                     s->metal, lw->ffn_gate_inp->offset,
+                     n_embd, (uint32_t)spec->n_expert, 0u, NULL) &&
+                 qw3_metal_session_q4_sparse_moe_topk_from_router_scratch(
+                     s->metal, lw->ffn_gate_exps->offset, lw->ffn_up_exps->offset,
+                     (uint32_t)lw->ffn_gate_exps->type,
+                     lw->ffn_down_exps->offset, (uint32_t)lw->ffn_down_exps->type,
+                     (uint32_t)spec->n_expert_used, n_embd, (uint32_t)spec->n_ff_expert);
+            if (ok && q4_prof >= 2 && il == 0) {
+                double t0 = qw3_now_sec(); qw3_metal_synchronize(); qw3_metal_begin_commands();
+                fprintf(stderr, " L0.sparse_moe=%.2fms", (qw3_now_sec() - t0) * 1000.0);
+            }
+            ok = ok &&
+                 qw3_metal_session_shared_gate_up_silu_x1_to_inner(
+                     s->metal, lw->ffn_gate_shared->offset,
+                     lw->ffn_up_shared->offset, lw->ffn_gate_inp_shexp->offset,
+                     n_embd, (uint32_t)spec->n_ff_shared, sh_scalar_off) &&
+                 qw3_metal_session_matvec_q8_0_inner_scale_add_x0(
+                     s->metal, lw->ffn_down_shared->offset,
+                     (uint32_t)spec->n_ff_shared, n_embd, sh_scalar_off) &&
+                 (fuse_next_norm
+                     ? qw3_metal_session_q4_hc_combine_norm(
+                           s->metal, next_norm_off, 1u, n_embd, hc, eps, 1)
+                     : qw3_metal_session_q4_hc_combine(s->metal, 1u, n_embd, hc, 1));
+            if (ok) attn_norm_ready = fuse_next_norm;
+        }
+        if (ok && q4_prof >= 2 && il == 0) {
+            double t0 = qw3_now_sec(); qw3_metal_synchronize(); qw3_metal_begin_commands();
+            fprintf(stderr, " L0.shared=%.2fms\n", (qw3_now_sec() - t0) * 1000.0);
+        }
+        if (ok && flush_every > 0 && (((il + 1) % flush_every) == 0) && il + 1 < spec->n_layer) {
+            const double t_s0 = q4_prof ? qw3_now_sec() : 0.0;
+            if (use_sync_chunk) {
+                ok = qw3_metal_synchronize() && qw3_metal_begin_commands();
+            } else {
+                ok = qw3_metal_flush_commands();
+            }
+            if (q4_prof) {
+                fprintf(stderr, "q4prof pos=%d L%d..%d %s=%.1fms ",
+                        s->kv.pos, il + 1 - flush_every, il,
+                        use_sync_chunk ? "sync" : "flush",
+                        (qw3_now_sec() - t_s0) * 1000.0);
+            }
+        }
+    }
+
+    const double t_prof_head0 = q4_prof ? qw3_now_sec() : 0.0;
+    int cpu_logits_written = 0;
+    if (ok && logits_mode == QW3_METAL_LOGITS_DEFER) {
+        ok = qw3_metal_synchronize();
+    } else if (ok) {
+        float *logits_out = (logits_mode == QW3_METAL_LOGITS_READ) ? s->logits : NULL;
+        ok = attn_norm_ready
+            ? qw3_metal_session_q4_hc_mix_prenormed(
+                  s->metal,
+                  0ull, w->output_hc_down->offset, 0ull, w->output_hc_up->offset,
+                  0, 0, 1u, n_embd, hc, hc_lr, eps, 0)
+            : qw3_metal_session_q4_hc_mix(
+                  s->metal, w->output_hc_norm->offset,
+                  0ull, w->output_hc_down->offset, 0ull, w->output_hc_up->offset,
+                  0, 0, 1u, n_embd, hc, hc_lr, eps, 0);
+        if (ok && w->output->type == QW3_TENSOR_Q8_0) {
+            ok = qw3_metal_session_matvec_q8_0_x1_to_logits(
+                s->metal, w->output->offset, n_embd, (uint32_t)spec->n_vocab, logits_out);
+        } else if (ok && w->output->type == QW3_TENSOR_Q6_K) {
+            ok = qw3_metal_session_matvec_q6_k_x1_to_logits(
+                s->metal, w->output->offset, n_embd, (uint32_t)spec->n_vocab, logits_out);
+        } else {
+            ok = 0;
+        }
+        if (ok && logits_out) cpu_logits_written = 1;
+        if (ok && !logits_out) ok = qw3_metal_synchronize();
+        if (q4_prof) {
+            const double t_end = qw3_now_sec();
+            fprintf(stderr, "ple=%.1fms gpu_wait=%.1fms cpu_calc=%.1fms tail+head=%.1fms TOTAL=%.1fms\n",
+                    (t_prof_ple - t_prof0) * 1000.0,
+                    cpu_moe_wait_ms, cpu_moe_calc_ms,
+                    (t_end - t_prof_head0) * 1000.0,
+                    (t_end - t_prof0) * 1000.0);
+        }
+    } else {
+        (void)qw3_metal_synchronize();
+    }
+
+    if (ok) {
+        if (prev_len > 0 && prev_len <= 16) {
+            memcpy(s->q4.ple_prev_tokens, prev_tmp, (size_t)prev_len * sizeof(int));
+        }
+        token_vec_push(&s->tokens, token);
+        s->kv.pos++;
+        s->valid = true;
+        s->cpu_logits_valid = cpu_logits_written != 0;
+    } else if (err && errlen && !err[0]) {
+        snprintf(err, errlen, "Qwen4-Exp Metal eval failed at layer %d", fail_layer);
+    }
+
+    free(ple_emb);
+    free(emb);
+    return ok ? 0 : -1;
+}
+
+static int
+qw3_metal_session_eval_qwen4_prefill_batch(qw3_session *s, const int *tokens,
+                                           int n_tokens, char *err,
+                                           size_t errlen, int logits_mode) {
+    if (!s || !s->engine || !s->metal || !tokens || n_tokens <= 0) return -1;
+    if (err && errlen) err[0] = '\0';
+    if (n_tokens == 1) {
+        return qw3_metal_session_eval_qwen4_token(
+            s, tokens[0], err, errlen, logits_mode);
+    }
+    qw3_engine *e = s->engine;
+    const qw3_model *m = &e->model;
+    const qw3_weights *w = &e->weights;
+    const qw3_model_spec *spec = m->spec;
+    if (!spec || !m->qwen4.active) return -1;
+    if (qw3_session_uses_partial_metal(s)) {
+        if (err && errlen) {
+            snprintf(err, errlen,
+                     "Qwen4-Exp Metal batched prefill requires full %d-layer offload",
+                     spec->n_layer);
+        }
+        return -1;
+    }
+    if (s->kv.pos + (uint64_t)n_tokens > (uint64_t)s->ctx_size) {
+        if (err && errlen) snprintf(err, errlen, "context is full");
+        return -1;
+    }
+    for (int i = 0; i < n_tokens; i++) {
+        if (tokens[i] < 0 || tokens[i] >= spec->n_vocab) {
+            if (err && errlen) snprintf(err, errlen, "token %d is outside vocab", tokens[i]);
+            return -1;
+        }
+    }
+
+    const uint32_t pos0 = (uint32_t)s->kv.pos;
+    const uint32_t ntok = (uint32_t)n_tokens;
+    const uint32_t n_embd = (uint32_t)spec->n_embd;
+    const uint32_t hc = (uint32_t)m->qwen4.hc_count;
+    const uint32_t hc_lr = (uint32_t)m->qwen4.hc_low_rank;
+    const uint32_t ple_dil = (uint32_t)(m->qwen4.ple_ngram_size > 0 ? m->qwen4.ple_ngram_size : 1);
+    const uint32_t ple_hist = (m->qwen4.ple_layer >= 0 && m->qwen4.ple_conv_kernel > 1) ?
+        (uint32_t)(m->qwen4.ple_conv_kernel - 1) * ple_dil : 0u;
+    const float eps = m->meta.rms_eps;
+    const float rope_theta = m->meta.rope_freq_base;
+
+    const uint32_t n_qkv = (uint32_t)spec_tensor_linear_qkv(spec);
+    const uint32_t n_z = (uint32_t)spec->n_linear_inner;
+    const uint32_t v_heads = (uint32_t)spec->n_linear_v_heads;
+    const uint32_t qk_heads = (uint32_t)spec->n_linear_qk_heads;
+    const uint32_t lin_dim = (uint32_t)spec->n_linear_head_dim;
+    const uint32_t q_n = (uint32_t)(spec->n_head * spec->n_head_dim);
+    const uint32_t qg_n = (uint32_t)spec_tensor_cols_qg(spec);
+    const uint32_t kv_n = (uint32_t)spec_tensor_cols_kv(spec);
+
+    /* Per-token scratch layout: note beta comes BEFORE alpha in ssm_beta_alpha! */
+    const uint32_t lin_gate_offset = n_qkv;
+    const uint32_t lin_beta_offset = lin_gate_offset + n_z;
+    const uint32_t lin_alpha_offset = lin_beta_offset + v_heads;
+    const uint32_t lin_conv_offset = lin_alpha_offset + v_heads;
+    const uint32_t lin_inner_offset = lin_conv_offset + n_qkv;
+    const uint32_t lin_attn_offset = lin_inner_offset + n_z;
+
+    const uint32_t gqa_qg_offset = 0u;
+    const uint32_t gqa_k_offset = gqa_qg_offset + qg_n;
+    const uint32_t gqa_v_offset = gqa_k_offset + kv_n;
+    const uint32_t gqa_q_tmp_offset = gqa_v_offset + kv_n;
+    const uint32_t gqa_k_tmp_offset = gqa_q_tmp_offset + q_n;
+    const uint32_t gqa_q_rope_offset = gqa_k_tmp_offset + kv_n;
+    const uint32_t gqa_k_rope_offset = gqa_q_rope_offset + q_n;
+    const uint32_t gqa_gate_offset = gqa_k_rope_offset + kv_n;
+    const uint32_t gqa_inner_offset = gqa_gate_offset + q_n;
+    const uint32_t gqa_attn_offset = gqa_inner_offset + q_n;
+
+    const uint32_t lin_attn_end = lin_attn_offset + n_embd;
+    const uint32_t gqa_attn_end = gqa_attn_offset + n_embd;
+    const uint32_t router_offset = lin_attn_end > gqa_attn_end ? lin_attn_end : gqa_attn_end;
+    const uint32_t moe_hidden_offset = router_offset + (uint32_t)spec->n_expert;
+    const uint32_t shared_gate_offset =
+        moe_hidden_offset + (uint32_t)(spec->n_expert_used * spec->n_ff_expert);
+    const uint32_t shared_up_offset = shared_gate_offset + (uint32_t)spec->n_ff_shared;
+    const uint32_t shared_hidden_offset = shared_up_offset + (uint32_t)spec->n_ff_shared;
+    const uint32_t shared_down_offset = shared_hidden_offset + (uint32_t)spec->n_ff_shared;
+    const uint32_t shared_scalar_offset = shared_down_offset + n_embd;
+    const uint32_t stage_stride = shared_scalar_offset + 1u;
+
+    const uint32_t ple_dim = (m->qwen4.ple_layer >= 0) ?
+        (uint32_t)(m->qwen4.ple_n_heads * m->qwen4.ple_head_dim) : 0u;
+    float *emb_batch = qw3_xmalloc((size_t)ntok * (size_t)n_embd * sizeof(float));
+    float *ple_batch = ple_dim ?
+        qw3_xmalloc((size_t)ntok * (size_t)ple_dim * sizeof(float)) : NULL;
+    int prev_tmp[16];
+    const int prev_len = s->q4.ple_prev_len;
+    if (prev_len > 0 && prev_len <= 16) {
+        memcpy(prev_tmp, s->q4.ple_prev_tokens, (size_t)prev_len * sizeof(int));
+    }
+
+    int ok = cpu_qwen4_ple_batch_lookup(m, w, prev_tmp, prev_len, tokens, ntok,
+                                        n_embd, emb_batch, ple_batch) ? 1 : 0;
+    if (!ok) {
+        if (err && errlen) snprintf(err, errlen, "Qwen4-Exp batch embedding/PLE lookup failed");
+        free(ple_batch);
+        free(emb_batch);
+        return -1;
+    }
+
+    ok = qw3_metal_session_q4_prepare(s->metal, ntok, n_embd, hc, hc_lr,
+                                      ple_hist, stage_stride) &&
+         qw3_metal_begin_commands() &&
+         qw3_metal_session_q4_hc_init_from_host(s->metal, emb_batch, ntok, n_embd, hc);
+
+    int full_slot = 0;
+    int linear_slot = 0;
+    int fail_layer = -1;
+    const int q4_prof = getenv("QW3_Q4_PROFILE") ? atoi(getenv("QW3_Q4_PROFILE")) : 0;
+    const double t_pf0 = q4_prof ? qw3_now_sec() : 0.0;
+    double pf_gpu_wait_ms = 0.0, pf_cpu_calc_ms = 0.0;
+    const char *flush_env = getenv("QW3_Q4_PREFILL_FLUSH_EVERY");
+    if (!flush_env) flush_env = getenv("QW3_Q4_FLUSH_EVERY");
+    const int flush_every = flush_env ? atoi(flush_env)
+        : (qw3_q4_session_fits_metal(s, 1) ? 0 : 8);
+    const int use_sync_chunk = getenv("QW3_Q4_ASYNC_CHUNK") == NULL;
+    const int cpu_moe_start = e->q4_cpu_moe_start_layer;
+    float *cpu_moe_x1 = NULL, *cpu_moe_out = NULL, *cpu_moe_w = NULL;
+    int32_t *cpu_moe_ids = NULL;
+    if (cpu_moe_start < spec->n_layer) {
+        cpu_moe_x1 = qw3_xmalloc((size_t)ntok * (size_t)n_embd * sizeof(float));
+        cpu_moe_out = qw3_xmalloc((size_t)ntok * (size_t)n_embd * sizeof(float));
+        cpu_moe_w = qw3_xmalloc((size_t)ntok * (size_t)spec->n_expert_used * sizeof(float));
+        cpu_moe_ids = qw3_xmalloc((size_t)ntok * (size_t)spec->n_expert_used * sizeof(int32_t));
+    }
+    int pf_attn_norm_ready = 0;
+    for (int il = 0; ok && il < spec->n_layer; il++) {
+        fail_layer = il;
+        const qw3_layer_weights *lw = &w->layer[il];
+        if (m->qwen4.ple_layer == il && ple_batch) {
+            ok = qw3_metal_session_q4_ple_layer(
+                s->metal, ple_batch,
+                lw->ple_key->offset, lw->ple_value->offset,
+                lw->ple_norm_key->offset, lw->ple_norm_query->offset,
+                lw->ple_norm_conv->offset, lw->ple_conv1d->offset,
+                ntok, n_embd, hc,
+                (uint32_t)m->qwen4.ple_conv_kernel,
+                ple_dil, eps);
+            pf_attn_norm_ready = 0;
+        }
+        if (ok) {
+            if (pf_attn_norm_ready) {
+                ok = qw3_metal_session_q4_hc_mix_prenormed(
+                    s->metal,
+                    lw->hc_attn_down_inject ? lw->hc_attn_down_inject->offset : 0ull,
+                    lw->hc_attn_down ? lw->hc_attn_down->offset : 0ull,
+                    lw->hc_attn_inject ? lw->hc_attn_inject->offset : 0ull,
+                    lw->hc_attn_up->offset,
+                    lw->hc_attn_down_inject != NULL, 1,
+                    ntok, n_embd, hc, hc_lr, eps, 1);
+                pf_attn_norm_ready = 0;
+            } else {
+                ok = qw3_metal_session_q4_hc_mix(
+                    s->metal, lw->hc_attn_norm->offset,
+                    lw->hc_attn_down_inject ? lw->hc_attn_down_inject->offset : 0ull,
+                    lw->hc_attn_down ? lw->hc_attn_down->offset : 0ull,
+                    lw->hc_attn_inject ? lw->hc_attn_inject->offset : 0ull,
+                    lw->hc_attn_up->offset,
+                    lw->hc_attn_down_inject != NULL, 1,
+                    ntok, n_embd, hc, hc_lr, eps, 1);
+            }
+        }
+        if (ok && qw3_spec_layer_is_full_attention(spec, (uint32_t)il)) {
+            const uint32_t kpool = (uint32_t)m->qwen4.indexer_compress_ratio;
+            const uint32_t idx_dim = (uint32_t)m->qwen4.indexer_key_length;
+            const uint32_t idx_qh = (uint32_t)m->qwen4.indexer_head_count;
+            const uint32_t budget_blocks = (kpool > 1u && m->qwen4.indexer_top_k > 0) ?
+                ((uint32_t)m->qwen4.indexer_top_k / kpool) : 0u;
+            const int use_qsa = (kpool > 1u && idx_dim > 0u && idx_qh > 0u &&
+                                 budget_blocks > 0u && lw->indexer_k_proj &&
+                                 lw->indexer_q_proj && lw->indexer_k_norm &&
+                                 lw->indexer_q_norm);
+            if (use_qsa) {
+                ok = qw3_metal_session_q4_qsa_update_kpool(
+                    s->metal, lw->indexer_k_proj->offset,
+                    lw->indexer_k_norm->offset, (uint32_t)full_slot,
+                    (uint32_t)s->kv.n_full_layers, pos0,
+                    ntok, n_embd, kpool, idx_dim, (uint32_t)spec->rope_dim,
+                    rope_theta, eps, 1);
+            }
+            ok = ok &&
+                 qw3_metal_session_batch_matmul_q8_0_x1_to_scratch(
+                     s->metal, lw->attn_q_proj->offset, ntok, n_embd,
+                     qg_n, gqa_qg_offset, stage_stride) &&
+                 qw3_metal_session_batch_matmul_q8_0_x1_to_scratch(
+                     s->metal, lw->attn_k_proj->offset, ntok, n_embd,
+                     kv_n, gqa_k_offset, stage_stride) &&
+                 qw3_metal_session_batch_matmul_q8_0_x1_to_scratch(
+                     s->metal, lw->attn_v_proj->offset, ntok, n_embd,
+                     kv_n, gqa_v_offset, stage_stride) &&
+                 qw3_metal_session_batch_gqa_norm_rope_from_scratch(
+                     s->metal, lw->attn_q_norm->offset, lw->attn_k_norm->offset,
+                     ntok, (uint32_t)spec->n_head, (uint32_t)spec->n_head_kv,
+                     (uint32_t)spec->n_head_dim, (uint32_t)spec->rope_dim,
+                     pos0, rope_theta, eps, gqa_qg_offset, gqa_k_offset,
+                     gqa_q_tmp_offset, gqa_k_tmp_offset, gqa_q_rope_offset,
+                     gqa_k_rope_offset, gqa_gate_offset, stage_stride) &&
+                 qw3_metal_session_batch_gqa_write_cache_from_scratch(
+                     s->metal, (uint32_t)full_slot, pos0, ntok,
+                     (uint32_t)spec->n_head_kv, (uint32_t)spec->n_head_dim,
+                     gqa_k_rope_offset, gqa_v_offset, stage_stride);
+            if (ok && use_qsa && ((pos0 + ntok) / kpool) > budget_blocks) {
+                ok = qw3_metal_session_q4_qsa_sparse_attend(
+                    s->metal, lw->indexer_q_proj->offset,
+                    lw->indexer_q_norm->offset, (uint32_t)full_slot,
+                    pos0, ntok, n_embd, (uint32_t)spec->n_head,
+                    (uint32_t)spec->n_head_kv, (uint32_t)spec->n_head_dim,
+                    kpool, idx_qh, idx_dim, budget_blocks,
+                    (uint32_t)spec->rope_dim, rope_theta, eps, 1,
+                    gqa_q_rope_offset, gqa_gate_offset, gqa_inner_offset,
+                    stage_stride);
+            } else if (ok) {
+                ok = qw3_metal_session_batch_gqa_cached_attn_from_scratch(
+                    s->metal, (uint32_t)full_slot, pos0, ntok,
+                    (uint32_t)spec->n_head, (uint32_t)spec->n_head_kv,
+                    (uint32_t)spec->n_head_dim, gqa_q_rope_offset,
+                    gqa_gate_offset, gqa_inner_offset, stage_stride);
+            }
+            ok = ok &&
+                 qw3_metal_session_batch_matmul_q8_0_scratch_to_x1(
+                     s->metal, lw->attn_o_proj->offset, ntok, q_n,
+                     n_embd, gqa_inner_offset, stage_stride);
+            full_slot++;
+        } else if (ok) {
+            if (lw->linear_qkv_gate) {
+                ok = qw3_metal_session_batch_matmul_q8_0_x1_to_scratch(
+                    s->metal, lw->linear_qkv_gate->offset, ntok, n_embd,
+                    n_qkv + n_z, 0u, stage_stride);
+            } else {
+                ok = qw3_metal_session_batch_matmul_q8_0_x1_to_scratch(
+                         s->metal, lw->linear_qkv_proj->offset, ntok, n_embd,
+                         n_qkv, 0u, stage_stride) &&
+                     qw3_metal_session_batch_matmul_q8_0_x1_to_scratch(
+                         s->metal, lw->linear_gate_proj->offset, ntok, n_embd,
+                         n_z, lin_gate_offset, stage_stride);
+            }
+            if (ok) {
+                if (lw->linear_ssm_beta_alpha) {
+                    if (lw->linear_ssm_beta_alpha->type == QW3_TENSOR_Q8_0) {
+                        ok = qw3_metal_session_batch_matmul_q8_0_x1_to_scratch(
+                            s->metal, lw->linear_ssm_beta_alpha->offset, ntok, n_embd,
+                            2u * v_heads, lin_beta_offset, stage_stride);
+                    } else if (lw->linear_ssm_beta_alpha->type == QW3_TENSOR_F32) {
+                        ok = qw3_metal_session_batch_matmul_f32_x1_to_scratch(
+                            s->metal, lw->linear_ssm_beta_alpha->offset, ntok, n_embd,
+                            2u * v_heads, lin_beta_offset, stage_stride);
+                    } else {
+                        ok = 0;
+                    }
+                } else {
+                    ok = qw3_metal_session_batch_matmul_f32_pair_x1_to_scratch(
+                        s->metal, lw->linear_ssm_alpha->offset,
+                        lw->linear_ssm_beta->offset, ntok, n_embd, v_heads,
+                        lin_alpha_offset, lin_beta_offset, stage_stride);
+                }
+            }
+            ok = ok &&
+                 qw3_metal_session_batch_conv1d_step_from_scratch(
+                     s->metal, lw->linear_conv_weight->offset,
+                     (uint32_t)linear_slot, ntok, n_qkv, 0u,
+                     lin_conv_offset, stage_stride) &&
+                 qw3_metal_session_batch_l2norm_qk_from_scratch(
+                     s->metal, ntok, lin_conv_offset, stage_stride,
+                     qk_heads, lin_dim, eps) &&
+                 qw3_metal_session_batch_deltanet_fused_gdn_sigmoid_from_scratch(
+                     s->metal, lw->linear_ssm_dt_bias->offset,
+                     lw->linear_ssm_a->offset, lw->linear_ssm_norm->offset,
+                     (uint32_t)linear_slot, ntok, lin_conv_offset,
+                     lin_gate_offset, lin_alpha_offset, lin_beta_offset,
+                     lin_inner_offset, stage_stride, qk_heads, v_heads,
+                     lin_dim, eps) &&
+                 qw3_metal_session_batch_matmul_q8_0_scratch_to_x1(
+                     s->metal, lw->linear_ssm_out->offset, ntok, n_z,
+                     n_embd, lin_inner_offset, stage_stride);
+            linear_slot++;
+        }
+        /* Fused combine attention output (in obj.prefillX1) into res_hc + FFN grouped RMSNorm */
+        ok = ok &&
+             qw3_metal_session_q4_hc_combine_norm(
+                 s->metal, lw->hc_ffn_norm->offset, ntok, n_embd, hc, eps, 2) &&
+             qw3_metal_session_q4_hc_mix_prenormed(
+                 s->metal,
+                 lw->hc_ffn_down_inject ? lw->hc_ffn_down_inject->offset : 0ull,
+                 lw->hc_ffn_down ? lw->hc_ffn_down->offset : 0ull,
+                 lw->hc_ffn_inject ? lw->hc_ffn_inject->offset : 0ull,
+                 lw->hc_ffn_up->offset,
+                 lw->hc_ffn_down_inject != NULL, 1,
+                 ntok, n_embd, hc, hc_lr, eps, 1);
+        const int pf_next_has_ple = (il + 1 < spec->n_layer && m->qwen4.ple_layer == il + 1 && ple_batch != NULL);
+        const int pf_fuse_next_norm = (il + 1 < spec->n_layer) ? !pf_next_has_ple
+            : (logits_mode != QW3_METAL_LOGITS_DEFER);
+        const uint64_t pf_next_norm_off = (il + 1 < spec->n_layer)
+            ? w->layer[il + 1].hc_attn_norm->offset
+            : w->output_hc_norm->offset;
+        if (ok && il >= cpu_moe_start) {
+            const double tc0 = q4_prof ? qw3_now_sec() : 0.0;
+            ok = qw3_metal_session_batch_matmul_f32_x1_to_scratch(
+                     s->metal, lw->ffn_gate_inp->offset, ntok, n_embd,
+                     (uint32_t)spec->n_expert, router_offset, stage_stride) &&
+                 qw3_metal_session_q4_read_moe_inputs(
+                     s->metal, ntok, n_embd, (uint32_t)spec->n_expert_used,
+                     router_offset, stage_stride,
+                     cpu_moe_x1, cpu_moe_ids, cpu_moe_w);
+            const double tc1 = q4_prof ? qw3_now_sec() : 0.0;
+            /* Launch GPU shared FFN projections asynchronously in CB2 while CPU runs routed MoE. */
+            if (ok) {
+                ok = qw3_metal_begin_commands() &&
+                     qw3_metal_session_batch_matmul_q8_0_x1_to_scratch(
+                         s->metal, lw->ffn_gate_shared->offset, ntok, n_embd,
+                         (uint32_t)spec->n_ff_shared, shared_gate_offset, stage_stride) &&
+                     qw3_metal_session_batch_matmul_q8_0_x1_to_scratch(
+                         s->metal, lw->ffn_up_shared->offset, ntok, n_embd,
+                         (uint32_t)spec->n_ff_shared, shared_up_offset, stage_stride) &&
+                     qw3_metal_session_batch_matmul_f32_x1_to_scratch(
+                         s->metal, lw->ffn_gate_inp_shexp->offset, ntok, n_embd,
+                         1u, shared_scalar_offset, stage_stride) &&
+                     qw3_metal_session_batch_silu_mul_scratch_to_scratch(
+                         s->metal, ntok, (uint32_t)spec->n_ff_shared,
+                         shared_gate_offset, shared_up_offset,
+                         shared_hidden_offset, stage_stride) &&
+                     qw3_metal_session_batch_matmul_q8_0_scratch_to_scratch(
+                         s->metal, lw->ffn_down_shared->offset, ntok,
+                         (uint32_t)spec->n_ff_shared, n_embd,
+                         shared_hidden_offset, shared_down_offset, stage_stride) &&
+                     qw3_metal_flush_commands();
+            }
+            if (ok) {
+                ok = cpu_qwen4_routed_moe_batch(
+                         m, lw, ntok, (uint32_t)spec->n_expert_used,
+                         n_embd, (uint32_t)spec->n_ff_expert,
+                         cpu_moe_x1, cpu_moe_ids, cpu_moe_w, cpu_moe_out);
+            }
+            const double tc2 = q4_prof ? qw3_now_sec() : 0.0;
+            if (ok) {
+                ok = qw3_metal_session_q4_write_moe_output(
+                         s->metal, ntok, n_embd, cpu_moe_out) &&
+                     qw3_metal_session_batch_sigmoid_scale_scratch_add_x0(
+                         s->metal, ntok, n_embd, shared_down_offset,
+                         shared_scalar_offset, stage_stride) &&
+                     (pf_fuse_next_norm
+                         ? qw3_metal_session_q4_hc_combine_norm(
+                               s->metal, pf_next_norm_off, ntok, n_embd, hc, eps, 3)
+                         : qw3_metal_session_q4_hc_combine(s->metal, ntok, n_embd, hc, 3));
+                if (ok) pf_attn_norm_ready = pf_fuse_next_norm;
+            }
+            if (q4_prof) {
+                pf_gpu_wait_ms += (tc1 - tc0) * 1000.0;
+                pf_cpu_calc_ms += (tc2 - tc1) * 1000.0;
+            }
+        } else {
+            ok = ok &&
+                 qw3_metal_session_q4_zero_x0(s->metal, ntok, n_embd, 1) &&
+                 qw3_metal_session_batch_matmul_f32_x1_to_scratch(
+                     s->metal, lw->ffn_gate_inp->offset, ntok, n_embd,
+                     (uint32_t)spec->n_expert, router_offset, stage_stride) &&
+                 qw3_metal_session_q4_batch_sparse_moe_topk_from_router_scratch(
+                     s->metal, lw->ffn_gate_exps->offset, lw->ffn_up_exps->offset,
+                     (uint32_t)lw->ffn_gate_exps->type,
+                     lw->ffn_down_exps->offset, (uint32_t)lw->ffn_down_exps->type,
+                     ntok, (uint32_t)spec->n_expert_used, n_embd,
+                     (uint32_t)spec->n_ff_expert, router_offset,
+                     moe_hidden_offset, stage_stride) &&
+                 qw3_metal_session_batch_matmul_q8_0_x1_to_scratch(
+                     s->metal, lw->ffn_gate_shared->offset, ntok, n_embd,
+                     (uint32_t)spec->n_ff_shared, shared_gate_offset, stage_stride) &&
+                 qw3_metal_session_batch_matmul_q8_0_x1_to_scratch(
+                     s->metal, lw->ffn_up_shared->offset, ntok, n_embd,
+                     (uint32_t)spec->n_ff_shared, shared_up_offset, stage_stride) &&
+                 qw3_metal_session_batch_matmul_f32_x1_to_scratch(
+                     s->metal, lw->ffn_gate_inp_shexp->offset, ntok, n_embd,
+                     1u, shared_scalar_offset, stage_stride) &&
+                 qw3_metal_session_batch_silu_mul_scratch_to_scratch(
+                     s->metal, ntok, (uint32_t)spec->n_ff_shared,
+                     shared_gate_offset, shared_up_offset,
+                     shared_hidden_offset, stage_stride) &&
+                 qw3_metal_session_batch_matmul_q8_0_scratch_to_scratch(
+                     s->metal, lw->ffn_down_shared->offset, ntok,
+                     (uint32_t)spec->n_ff_shared, n_embd,
+                     shared_hidden_offset, shared_down_offset, stage_stride) &&
+                 qw3_metal_session_batch_sigmoid_scale_scratch_add_x0(
+                     s->metal, ntok, n_embd, shared_down_offset,
+                     shared_scalar_offset, stage_stride) &&
+                 (pf_fuse_next_norm
+                     ? qw3_metal_session_q4_hc_combine_norm(
+                           s->metal, pf_next_norm_off, ntok, n_embd, hc, eps, 3)
+                     : qw3_metal_session_q4_hc_combine(s->metal, ntok, n_embd, hc, 3));
+            if (ok) pf_attn_norm_ready = pf_fuse_next_norm;
+        }
+        if (ok && flush_every > 0 && (((il + 1) % flush_every) == 0) && il + 1 < spec->n_layer) {
+            if (use_sync_chunk) {
+                ok = qw3_metal_synchronize() && qw3_metal_begin_commands();
+            } else {
+                ok = qw3_metal_flush_commands();
+            }
+        }
+    }
+
+    if (ok && logits_mode != QW3_METAL_LOGITS_DEFER) {
+        ok = (pf_attn_norm_ready
+                 ? qw3_metal_session_q4_hc_mix_prenormed(
+                       s->metal,
+                       0ull, w->output_hc_down->offset, 0ull, w->output_hc_up->offset,
+                       0, 0, ntok, n_embd, hc, hc_lr, eps, 1)
+                 : qw3_metal_session_q4_hc_mix(
+                       s->metal, w->output_hc_norm->offset,
+                       0ull, w->output_hc_down->offset, 0ull, w->output_hc_up->offset,
+                       0, 0, ntok, n_embd, hc, hc_lr, eps, 1)) &&
+             qw3_metal_session_copy_batch_x1_to_x1(s->metal, ntok - 1u, n_embd);
+        if (ok && w->output->type == QW3_TENSOR_Q8_0) {
+            ok = qw3_metal_session_matvec_q8_0_x1_to_logits(
+                s->metal, w->output->offset, n_embd, (uint32_t)spec->n_vocab,
+                logits_mode == QW3_METAL_LOGITS_READ ? s->logits : NULL);
+        } else if (ok && w->output->type == QW3_TENSOR_Q6_K) {
+            ok = qw3_metal_session_matvec_q6_k_x1_to_logits(
+                s->metal, w->output->offset, n_embd, (uint32_t)spec->n_vocab,
+                logits_mode == QW3_METAL_LOGITS_READ ? s->logits : NULL);
+        } else {
+            ok = 0;
+        }
+        if (ok && logits_mode != QW3_METAL_LOGITS_READ) {
+            ok = qw3_metal_synchronize();
+        }
+    } else {
+        int sync_ok = qw3_metal_synchronize();
+        ok = ok && sync_ok;
+    }
+
+    if (ok) {
+        if (q4_prof) {
+            const double t_pf_end = qw3_now_sec();
+            fprintf(stderr, "q4pf ntok=%u gpu_wait=%.1fms cpu_calc=%.1fms TOTAL=%.1fms (%.1f tok/s)\n",
+                    ntok, pf_gpu_wait_ms, pf_cpu_calc_ms,
+                    (t_pf_end - t_pf0) * 1000.0,
+                    (double)ntok / (t_pf_end - t_pf0));
+        }
+        if (prev_len > 0 && prev_len <= 16) {
+            memcpy(s->q4.ple_prev_tokens, prev_tmp, (size_t)prev_len * sizeof(int));
+        }
+        for (int i = 0; i < n_tokens; i++) token_vec_push(&s->tokens, tokens[i]);
+        s->kv.pos += n_tokens;
+        s->valid = true;
+        s->cpu_logits_valid = logits_mode == QW3_METAL_LOGITS_READ;
+    } else if (err && errlen && !err[0]) {
+        snprintf(err, errlen, "Qwen4-Exp Metal batch prefill failed at layer %d", fail_layer);
+    }
+
+    free(cpu_moe_ids);
+    free(cpu_moe_w);
+    free(cpu_moe_out);
+    free(cpu_moe_x1);
+    free(ple_batch);
+    free(emb_batch);
+    return ok ? 0 : -1;
+}
+#endif
+
 static int
 qw3_metal_session_eval_prefill_batch_mode(qw3_session *s, const int *tokens,
                                           int n_tokens, char *err,
@@ -15414,6 +18672,19 @@ qw3_metal_session_eval_prefill_batch_mode(qw3_session *s, const int *tokens,
     return -1;
 #else
     if (!s || !s->engine || !s->metal || !tokens || n_tokens <= 0) return -1;
+    if (s->engine->model.qwen4.active) {
+        int i = 0;
+        while (i < n_tokens) {
+            int rem = n_tokens - i;
+            int n = rem > 512 ? 512 : rem;
+            const int mode = (i + n == n_tokens) ? logits_mode : QW3_METAL_LOGITS_DEFER;
+            if (qw3_metal_session_eval_qwen4_prefill_batch(
+                    s, tokens + i, n, err, errlen, mode) != 0)
+                return -1;
+            i += n;
+        }
+        return 0;
+    }
     if (s->engine->model.spec &&
         s->engine->model.spec->ffn_kind == QW3_FFN_DENSE) {
         const qw3_model_spec *spec = s->engine->model.spec;
@@ -16414,6 +19685,7 @@ static int qw3_metal_session_eval_dense_token(qw3_session *s, int token,
                                                char *err, size_t errlen,
                                                int logits_mode) {
     if (!s || !s->engine || !s->metal) return -1;
+    if (err && errlen) err[0] = '\0';
     qw3_engine *e = s->engine;
     const qw3_model_spec *spec = e->model.spec;
     if (!spec || spec->ffn_kind != QW3_FFN_DENSE) {
@@ -16945,6 +20217,10 @@ qw3_metal_session_eval_token_mode(qw3_session *s, int token,
     return -1;
 #else
     if (!s || !s->engine || !s->metal) return -1;
+    if (s->engine->model.qwen4.active) {
+        return qw3_metal_session_eval_qwen4_token(
+            s, token, err, errlen, logits_mode);
+    }
     if (s->engine->model.spec &&
         s->engine->model.spec->ffn_kind == QW3_FFN_DENSE) {
         return qw3_metal_session_eval_dense_token(
@@ -20146,7 +23422,7 @@ static int payload_read_metal_span(
 #endif
 
 uint64_t qw3_session_payload_bytes(qw3_session *s) {
-    if (!s || s->inkling) return 0;
+    if (!s || s->inkling || (s->engine && s->engine->model.qwen4.active)) return 0;
 #ifndef QW3_NO_METAL
     qw3_metal_state_info metal_info;
     if (s->engine && s->engine->backend == QW3_BACKEND_METAL) {
