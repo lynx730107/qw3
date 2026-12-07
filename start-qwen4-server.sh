@@ -8,10 +8,12 @@ if [ ! -x ./qw3-server ]; then
 fi
 
 MODEL="$root/../../models/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf"
-# --kv-q8 halves GQA KV RAM (~680 MiB at 64k ctx + 60 MiB DeltaNet + 80 MiB QSA
-# k_pool) + ~300 MiB prefill scratch: default 3 CPU-MoE layers (~16.08 GiB GPU
-# weights) keeps plenty of headroom inside 17.76 GiB working set with zero swap.
-# Override with QW3_Q4_CPU_MOE_LAYERS=2 or --aux-ctx 4096 as needed.
-export QW3_Q4_CPU_MOE_LAYERS="${QW3_Q4_CPU_MOE_LAYERS:-3}"
-exec ./qw3-server --metal --kv-q8 --ctx 65536 --aux-ctx 0 --port 8080 \
+# --kv-q8 halves GQA KV RAM (~1.33 GiB at 128k ctx + 60 MiB DeltaNet + 160 MiB
+# QSA k_pool). Shard 2 (10.73 GiB Engram/PLE table) streams directly from SSD
+# via F_NOCACHE + pread() through a bounded 216 MiB row cache (QW3_PLE_CACHE_MB).
+# Default 4 CPU-MoE layers (~15.68 GiB GPU weights) keeps 128k inside the
+# 17.76 GiB working set with zero swap. For 256k (--ctx 262144), set
+# QW3_Q4_CPU_MOE_LAYERS=8; for 64k (--ctx 65536), QW3_Q4_CPU_MOE_LAYERS=3.
+export QW3_Q4_CPU_MOE_LAYERS="${QW3_Q4_CPU_MOE_LAYERS:-4}"
+exec ./qw3-server --metal --kv-q8 --ctx 131072 --aux-ctx 0 --port 8080 \
     -m "$MODEL" "$@"

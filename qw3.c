@@ -585,17 +585,40 @@ typedef struct {
     uint64_t offset; /* byte offset from tensor data start */
 } qw3_tensor;
 
+#define QW3_PLE_CACHE_WAYS 4u
+#define QW3_PLE_CACHE_STRIPES 64u
+
+typedef struct {
+    int fd;
+    uint64_t data_offset;
+    uint64_t n_rows;
+    uint64_t row_bytes;
+    size_t n_sets;
+    uint64_t *tags;       /* [n_sets * 4], UINT64_MAX = empty */
+    uint8_t *clock_hand;  /* [n_sets], next victim way 0..3 */
+    uint8_t *used;        /* [n_sets * 4], second-chance bit */
+    uint8_t *data;        /* [n_sets * 4 * row_bytes], raw quantized rows */
+    pthread_mutex_t stripes[QW3_PLE_CACHE_STRIPES];
+    bool stripes_init;
+    uint64_t hits;
+    uint64_t misses;
+    uint64_t mem_bytes;
+} qw3_ple_cache;
+
 typedef struct {
     int fd;
     uint8_t *map;
     uint64_t map_size;
     uint64_t tensor_data_offset;
-    /* Optional secondary split shard (CPU-only mmap, e.g. Qwen4 Engram/PLE). */
+    /* Optional secondary split shard (e.g. Qwen4 Engram/PLE): streamed from
+     * SSD via F_NOCACHE + pread() with a bounded row cache by default, or
+     * CPU-only mmap when QW3_PLE_CACHE_MB=0. */
     int ple_fd;
     uint8_t *ple_map;
     uint64_t ple_map_size;
     uint64_t ple_tensor_data_offset;
     qw3_tensor ple_embd_tensor;
+    qw3_ple_cache ple_cache;
     bool has_ple_embd;
     qw3_tensor *tensors;
     uint32_t n_tensors;
@@ -1879,6 +1902,150 @@ static void parse_tensors(qw3_model *m, qw3_cursor *c) {
 
 static const char *tensor_type_name(uint32_t type);
 static qw3_tensor *model_find_tensor(const qw3_model *m, const char *name);
+static uint64_t cpu_tensor_row_bytes(const qw3_tensor *t);
+
+static bool ple_pread_all(int fd, void *buf, size_t len, uint64_t off) {
+    uint8_t *dst = (uint8_t *)buf;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t r = pread(fd, dst + done, len - done, (off_t)(off + done));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
+        done += (size_t)r;
+    }
+    return true;
+}
+
+static bool ple_cache_init(qw3_ple_cache *c, int fd, uint64_t data_offset,
+                           uint64_t n_rows, uint64_t row_bytes,
+                           uint64_t budget_bytes) {
+    memset(c, 0, sizeof(*c));
+    c->fd = -1;
+    if (fd < 0 || n_rows == 0 || row_bytes == 0) return false;
+    const uint64_t set_bytes =
+        (uint64_t)QW3_PLE_CACHE_WAYS * (row_bytes + sizeof(uint64_t) + 1ull) + 1ull;
+    uint64_t n_sets_u64 = budget_bytes / set_bytes;
+    if (n_sets_u64 < 64ull) n_sets_u64 = 64ull;
+    if (n_sets_u64 > 0x7fffffffULL) n_sets_u64 = 0x7fffffffULL;
+    const size_t n_sets = (size_t)n_sets_u64;
+    const size_t n_slots = n_sets * (size_t)QW3_PLE_CACHE_WAYS;
+
+    c->tags = (uint64_t *)malloc(n_slots * sizeof(uint64_t));
+    c->clock_hand = (uint8_t *)calloc(n_sets, sizeof(uint8_t));
+    c->used = (uint8_t *)calloc(n_slots, sizeof(uint8_t));
+    c->data = (uint8_t *)malloc(n_slots * (size_t)row_bytes);
+    if (!c->tags || !c->clock_hand || !c->used || !c->data) {
+        free(c->tags);
+        free(c->clock_hand);
+        free(c->used);
+        free(c->data);
+        memset(c, 0, sizeof(*c));
+        c->fd = -1;
+        return false;
+    }
+    for (size_t i = 0; i < n_slots; i++) c->tags[i] = UINT64_MAX;
+    for (uint32_t i = 0; i < QW3_PLE_CACHE_STRIPES; i++) {
+        pthread_mutex_init(&c->stripes[i], NULL);
+    }
+    c->stripes_init = true;
+    c->fd = fd;
+    c->data_offset = data_offset;
+    c->n_rows = n_rows;
+    c->row_bytes = row_bytes;
+    c->n_sets = n_sets;
+    c->mem_bytes = (uint64_t)n_slots * (row_bytes + sizeof(uint64_t) + 1ull) +
+                   (uint64_t)n_sets;
+    return true;
+}
+
+static void ple_cache_free(qw3_ple_cache *c) {
+    if (!c) return;
+    if (c->stripes_init) {
+        for (uint32_t i = 0; i < QW3_PLE_CACHE_STRIPES; i++) {
+            pthread_mutex_destroy(&c->stripes[i]);
+        }
+        c->stripes_init = false;
+    }
+    free(c->tags);
+    free(c->clock_hand);
+    free(c->used);
+    free(c->data);
+    memset(c, 0, sizeof(*c));
+    c->fd = -1;
+}
+
+static bool ple_cache_read_row(qw3_ple_cache *c, uint64_t row, uint8_t *raw_out) {
+    if (!c || !c->data || row >= c->n_rows) return false;
+    uint64_t h = row ^ (row >> 30);
+    h *= 0xbf58476d1ce4e5b9ull;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebull;
+    h ^= h >> 31;
+    const size_t set = (size_t)(((uint64_t)(uint32_t)h * (uint64_t)c->n_sets) >> 32);
+    const size_t base = set * (size_t)QW3_PLE_CACHE_WAYS;
+    pthread_mutex_t *mu = &c->stripes[set & (QW3_PLE_CACHE_STRIPES - 1u)];
+
+    pthread_mutex_lock(mu);
+    for (size_t w = 0; w < (size_t)QW3_PLE_CACHE_WAYS; w++) {
+        if (c->tags[base + w] == row) {
+            c->used[base + w] = 1;
+            memcpy(raw_out, c->data + (base + w) * (size_t)c->row_bytes,
+                   (size_t)c->row_bytes);
+            pthread_mutex_unlock(mu);
+            __atomic_fetch_add(&c->hits, 1ull, __ATOMIC_RELAXED);
+            return true;
+        }
+    }
+    pthread_mutex_unlock(mu);
+
+    const uint64_t file_off = c->data_offset + row * c->row_bytes;
+    if (!ple_pread_all(c->fd, raw_out, (size_t)c->row_bytes, file_off)) {
+        return false;
+    }
+
+    pthread_mutex_lock(mu);
+    for (size_t w = 0; w < (size_t)QW3_PLE_CACHE_WAYS; w++) {
+        if (c->tags[base + w] == row) {
+            c->used[base + w] = 1;
+            pthread_mutex_unlock(mu);
+            __atomic_fetch_add(&c->misses, 1ull, __ATOMIC_RELAXED);
+            return true;
+        }
+    }
+    size_t victim = (size_t)QW3_PLE_CACHE_WAYS;
+    for (size_t w = 0; w < (size_t)QW3_PLE_CACHE_WAYS; w++) {
+        if (c->tags[base + w] == UINT64_MAX) {
+            victim = w;
+            break;
+        }
+    }
+    if (victim == (size_t)QW3_PLE_CACHE_WAYS) {
+        uint8_t hand = c->clock_hand[set] & 3u;
+        for (size_t step = 0; step < (size_t)QW3_PLE_CACHE_WAYS; step++) {
+            if (!c->used[base + hand]) {
+                victim = hand;
+                c->clock_hand[set] = (uint8_t)((hand + 1u) & 3u);
+                break;
+            }
+            c->used[base + hand] = 0;
+            hand = (uint8_t)((hand + 1u) & 3u);
+        }
+        if (victim == (size_t)QW3_PLE_CACHE_WAYS) {
+            victim = hand;
+            c->clock_hand[set] = (uint8_t)((hand + 1u) & 3u);
+        }
+    }
+    c->tags[base + victim] = row;
+    c->used[base + victim] = 1;
+    memcpy(c->data + (base + victim) * (size_t)c->row_bytes, raw_out,
+           (size_t)c->row_bytes);
+    pthread_mutex_unlock(mu);
+    __atomic_fetch_add(&c->misses, 1ull, __ATOMIC_RELAXED);
+    return true;
+}
 
 static void model_read_ple_split_shard(qw3_model *m, const char *path) {
     if (m->meta.split_count != 2 || m->meta.split_no != 0) return;
@@ -1906,26 +2073,60 @@ static void model_read_ple_split_shard(qw3_model *m, const char *path) {
         free(shard2);
         exit(1);
     }
-    /* Keep the 10+ GiB Engram table CPU-only (MAP_PRIVATE + MADV_RANDOM) so it
-     * never wires GPU VRAM on unified-memory Apple Silicon. */
-    void *map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (map == MAP_FAILED) {
-        fprintf(stderr, "qw3: cannot mmap split shard 2 '%s': %s\n",
-                shard2, strerror(errno));
-        close(fd);
-        free(shard2);
-        exit(1);
+
+    /* Default: stream the 10+ GiB Engram/PLE table directly from SSD with
+     * F_NOCACHE + pread() through a bounded 216 MiB row cache so macOS page
+     * cache never bloats unified memory at 64k-256k context. Set
+     * QW3_PLE_CACHE_MB=0 to use legacy CPU-only mmap instead. */
+    int cache_mb = 216;
+    const char *cache_env = getenv("QW3_PLE_CACHE_MB");
+    if (cache_env && cache_env[0]) {
+        cache_mb = atoi(cache_env);
+        if (cache_mb < 0) cache_mb = 0;
+        if (cache_mb > 0 && cache_mb < 8) cache_mb = 8;
+        if (cache_mb > 2048) cache_mb = 2048;
     }
+
+    uint8_t *hdr_buf = NULL;
+    uint8_t *parse_base = NULL;
+    uint64_t parse_size = 0;
+    if (cache_mb > 0) {
+        size_t hdr_len = (size_t)((uint64_t)st.st_size < (1024ull * 1024ull)
+                                  ? (uint64_t)st.st_size : (1024ull * 1024ull));
+        hdr_buf = (uint8_t *)qw3_xmalloc(hdr_len);
+        if (!ple_pread_all(fd, hdr_buf, hdr_len, 0)) {
+            fprintf(stderr, "qw3: cannot read GGUF header from split shard 2 '%s': %s\n",
+                    shard2, strerror(errno));
+            free(hdr_buf);
+            close(fd);
+            free(shard2);
+            exit(1);
+        }
+        parse_base = hdr_buf;
+        parse_size = (uint64_t)hdr_len;
+    } else {
+        /* Legacy CPU-only mmap path (QW3_PLE_CACHE_MB=0). */
+        void *map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (map == MAP_FAILED) {
+            fprintf(stderr, "qw3: cannot mmap split shard 2 '%s': %s\n",
+                    shard2, strerror(errno));
+            close(fd);
+            free(shard2);
+            exit(1);
+        }
 #ifdef MADV_RANDOM
-    (void)madvise(map, (size_t)st.st_size, MADV_RANDOM);
+        (void)madvise(map, (size_t)st.st_size, MADV_RANDOM);
 #endif
+        m->ple_map = (uint8_t *)map;
+        parse_base = m->ple_map;
+        parse_size = (uint64_t)st.st_size;
+    }
     m->ple_fd = fd;
-    m->ple_map = (uint8_t *)map;
     m->ple_map_size = (uint64_t)st.st_size;
 
     qw3_cursor c = {
-        .base = m->ple_map,
-        .size = m->ple_map_size,
+        .base = parse_base,
+        .size = parse_size,
         .pos = 0,
         .error = {0},
     };
@@ -1961,22 +2162,49 @@ static void model_read_ple_split_shard(qw3_model *m, const char *path) {
         if (!cursor_u32(&c, &t.type) || !cursor_u64(&c, &t.rel_offset)) qw3_die(c.error);
         if (qw3_streq(s, "per_layer_token_embd.weight")) {
             m->ple_embd_tensor = t;
+            m->ple_embd_tensor.name = "per_layer_token_embd.weight";
+            m->ple_embd_tensor.name_len = 27;
             found = true;
         }
     }
     m->ple_tensor_data_offset = align_up(c.pos, 32);
+    free(hdr_buf);
     if (found) {
         m->ple_embd_tensor.offset = m->ple_tensor_data_offset + m->ple_embd_tensor.rel_offset;
         if (m->ple_embd_tensor.offset > m->ple_map_size) {
             qw3_die("per_layer_token_embd.weight points outside shard 2");
         }
         m->has_ple_embd = true;
-        qw3_log(stderr, QW3_LOG_TIMING,
-                "qw3: mapped CPU-only Engram/PLE shard %s (%.2f GiB, %s [%llu x %llu])\n",
-                shard2, (double)m->ple_map_size / (1024.0 * 1024.0 * 1024.0),
-                tensor_type_name(m->ple_embd_tensor.type),
-                (unsigned long long)m->ple_embd_tensor.dim[0],
-                (unsigned long long)m->ple_embd_tensor.dim[1]);
+        if (cache_mb > 0) {
+            const uint64_t row_bytes = cpu_tensor_row_bytes(&m->ple_embd_tensor);
+            if (row_bytes == 0 || m->ple_embd_tensor.ndim < 2 ||
+                m->ple_embd_tensor.offset + m->ple_embd_tensor.dim[1] * row_bytes > m->ple_map_size) {
+                qw3_die("invalid per_layer_token_embd.weight row geometry in shard 2");
+            }
+#ifdef F_NOCACHE
+            (void)fcntl(fd, F_NOCACHE, 1);
+#endif
+            if (!ple_cache_init(&m->ple_cache, fd, m->ple_embd_tensor.offset,
+                                m->ple_embd_tensor.dim[1], row_bytes,
+                                (uint64_t)cache_mb * 1024ull * 1024ull)) {
+                qw3_die("failed to allocate PLE SSD row cache");
+            }
+            qw3_log(stderr, QW3_LOG_TIMING,
+                    "qw3: streaming Engram/PLE shard %s via SSD (%.2f GiB on disk, %.1f MiB row cache, %zu rows, %s [%llu x %llu])\n",
+                    shard2, (double)m->ple_map_size / (1024.0 * 1024.0 * 1024.0),
+                    (double)m->ple_cache.mem_bytes / (1024.0 * 1024.0),
+                    m->ple_cache.n_sets * (size_t)QW3_PLE_CACHE_WAYS,
+                    tensor_type_name(m->ple_embd_tensor.type),
+                    (unsigned long long)m->ple_embd_tensor.dim[0],
+                    (unsigned long long)m->ple_embd_tensor.dim[1]);
+        } else {
+            qw3_log(stderr, QW3_LOG_TIMING,
+                    "qw3: mapped CPU-only Engram/PLE shard %s (%.2f GiB, %s [%llu x %llu])\n",
+                    shard2, (double)m->ple_map_size / (1024.0 * 1024.0 * 1024.0),
+                    tensor_type_name(m->ple_embd_tensor.type),
+                    (unsigned long long)m->ple_embd_tensor.dim[0],
+                    (unsigned long long)m->ple_embd_tensor.dim[1]);
+        }
     }
     free(shard2);
 }
@@ -2042,6 +2270,7 @@ static void model_release(qw3_model *m) {
     free(m->meta.token_types);
     free(m->meta.merge_texts);
     free(m->tensors);
+    ple_cache_free(&m->ple_cache);
     if (m->ple_map) munmap(m->ple_map, (size_t)m->ple_map_size);
     if (m->ple_fd >= 0) close(m->ple_fd);
     if (m->map) munmap(m->map, (size_t)m->map_size);
@@ -2435,30 +2664,20 @@ static uint64_t cpu_quant_lowbit_block_elems(uint32_t type);
 static bool cpu_dequant_lowbit_block(uint32_t type, const uint8_t *src,
                                  float dst[QW3_QK_K]);
 
-static bool tensor_read_dense_row(const qw3_model *m, const qw3_tensor *t,
-                                  uint64_t row, float *dst) {
-    const uint64_t quant_k_size = cpu_quant_k_block_size(t->type);
-    const uint64_t quant_lowbit_size = cpu_quant_lowbit_block_size(t->type);
-    if (t->ndim < 2 || row >= t->dim[1] ||
-        (!tensor_is_dense_float(t->type) && t->type != QW3_TENSOR_Q8_0 &&
-         quant_k_size == 0 && quant_lowbit_size == 0)) return false;
-
+static bool tensor_dequant_row_bytes(const qw3_tensor *t, const uint8_t *src,
+                                     float *dst) {
     const uint64_t n = t->dim[0];
-    const uint8_t *p = tensor_data(m, t);
     if (t->type == QW3_TENSOR_F32) {
-        const float *src = (const float *)p + row * n;
         memcpy(dst, src, (size_t)n * sizeof(float));
         return true;
     }
     if (t->type == QW3_TENSOR_F16) {
-        const uint8_t *src = p + row * n * sizeof(uint16_t);
         for (uint64_t i = 0; i < n; i++) {
             dst[i] = qw3_f16_to_f32(qw3_load_u16(src + i * sizeof(uint16_t)));
         }
         return true;
     }
     if (t->type == QW3_TENSOR_BF16) {
-        const uint8_t *src = p + row * n * sizeof(uint16_t);
         for (uint64_t i = 0; i < n; i++) {
             dst[i] = qw3_bf16_to_f32(qw3_load_u16(src + i * sizeof(uint16_t)));
         }
@@ -2468,7 +2687,6 @@ static bool tensor_read_dense_row(const qw3_model *m, const qw3_tensor *t,
         if ((n % 32) != 0) return false;
         const uint64_t blocks_per_row = n / 32;
         const uint64_t block_size = sizeof(uint16_t) + 32;
-        const uint8_t *src = p + row * blocks_per_row * block_size;
         for (uint64_t b = 0; b < blocks_per_row; b++) {
             const uint8_t *blk = src + b * block_size;
             float d = qw3_f16_to_f32(qw3_load_u16(blk));
@@ -2479,28 +2697,48 @@ static bool tensor_read_dense_row(const qw3_model *m, const qw3_tensor *t,
         }
         return true;
     }
+    const uint64_t quant_k_size = cpu_quant_k_block_size(t->type);
     if (quant_k_size != 0) {
         if ((n % QW3_QK_K) != 0) return false;
         const uint64_t blocks_per_row = n / QW3_QK_K;
-        const uint8_t *src = p + row * blocks_per_row * quant_k_size;
         for (uint64_t b = 0; b < blocks_per_row; b++) {
             if (!cpu_dequant_k_block(t->type, src + b * quant_k_size,
                                      dst + b * QW3_QK_K)) return false;
         }
         return true;
     }
+    const uint64_t quant_lowbit_size = cpu_quant_lowbit_block_size(t->type);
     if (quant_lowbit_size != 0) {
         const uint64_t block_elems = cpu_quant_lowbit_block_elems(t->type);
         if (block_elems == 0 || (n % block_elems) != 0) return false;
         const uint64_t blocks_per_row = n / block_elems;
-        const uint8_t *src = p + row * blocks_per_row * quant_lowbit_size;
         for (uint64_t b = 0; b < blocks_per_row; b++) {
             if (!cpu_dequant_lowbit_block(t->type, src + b * quant_lowbit_size,
-                                      dst + b * block_elems)) return false;
+                                          dst + b * block_elems)) return false;
         }
         return true;
     }
     return false;
+}
+
+static bool tensor_read_dense_row(const qw3_model *m, const qw3_tensor *t,
+                                  uint64_t row, float *dst) {
+    const uint64_t row_bytes = cpu_tensor_row_bytes(t);
+    if (t->ndim < 2 || row >= t->dim[1] || row_bytes == 0) return false;
+
+    if (m->has_ple_embd && t == &m->ple_embd_tensor && m->ple_cache.data != NULL) {
+        uint8_t stack_buf[1024];
+        uint8_t *raw = (row_bytes <= sizeof(stack_buf))
+            ? stack_buf : (uint8_t *)malloc((size_t)row_bytes);
+        if (!raw) return false;
+        bool ok = ple_cache_read_row((qw3_ple_cache *)&m->ple_cache, row, raw) &&
+                  tensor_dequant_row_bytes(t, raw, dst);
+        if (raw != stack_buf) free(raw);
+        return ok;
+    }
+
+    const uint8_t *p = tensor_data(m, t);
+    return tensor_dequant_row_bytes(t, p + row * row_bytes, dst);
 }
 
 static float tensor_read_dense_1d(const qw3_model *m, const qw3_tensor *t,
@@ -4958,7 +5196,7 @@ static void cpu_q4_ple_madvise_worker(void *ptr, size_t w_idx) {
     const uint32_t t1 = (uint32_t)(((uint64_t)(w_idx + 1u) * p->ntok) / p->n_workers);
     const uintptr_t pmask = ~(p->page_size - 1u);
     const uint8_t *emb_base = tensor_data(p->m, p->w->token_embd);
-    const uint8_t *ple_base = (p->ple_batch && p->w->per_layer_token_embd)
+    const uint8_t *ple_base = (p->ple_batch && p->w->per_layer_token_embd && p->m->ple_map)
         ? tensor_data(p->m, p->w->per_layer_token_embd) : NULL;
     for (uint32_t t = t0; t < t1; t++) {
         if (emb_base && p->emb_row_bytes > 0) {
@@ -5014,7 +5252,10 @@ static uint64_t cpu_tensor_row_bytes(const qw3_tensor *t) {
     const uint64_t kb = cpu_quant_k_block_size(t->type);
     if (kb) return (n / QW3_QK_K) * kb;
     const uint64_t lb = cpu_quant_lowbit_block_size(t->type);
-    if (lb) return (n / QW3_QK_K) * lb;
+    if (lb) {
+        const uint64_t be = cpu_quant_lowbit_block_elems(t->type);
+        return (be > 0 && (n % be) == 0) ? (n / be) * lb : 0;
+    }
     return 0;
 }
 
@@ -5081,7 +5322,7 @@ static bool cpu_qwen4_ple_batch_lookup(const qw3_model *m, const qw3_weights *w,
             .page_size = page_size, .failed = 0,
         };
         dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
-        if (ple_batch && ple_rb > 0) {
+        if (ple_batch && ple_rb > 0 && m->ple_map != NULL) {
             /* Probe up to 16 sample pages via mincore: only run madvise(MADV_WILLNEED)
              * when cold (non-resident pages), avoiding syscall overhead when warm. */
             const uint8_t *ple_base = tensor_data(m, w->per_layer_token_embd);
@@ -6693,14 +6934,26 @@ void qw3_engine_summary(qw3_engine *e) {
                 spec->n_expert, spec->n_expert_used, spec->n_ff_expert);
     }
     if (e->model.qwen4.active) {
-        qw3_log(stderr, QW3_LOG_OK,
-                "qw3: qwen4exp: hc=%d (lr=%d) ple_layer=%d (%dx%d CPU mmap) qsa=%s(comp=%d,budget=%d)\n",
-                e->model.qwen4.hc_count, e->model.qwen4.hc_low_rank,
-                e->model.qwen4.ple_layer, e->model.qwen4.ple_n_heads,
-                e->model.qwen4.ple_head_dim,
-                e->model.qwen4.indexer_top_k > 0 ? "on" : "off",
-                e->model.qwen4.indexer_compress_ratio,
-                e->model.qwen4.indexer_top_k);
+        if (e->model.ple_cache.data != NULL) {
+            qw3_log(stderr, QW3_LOG_OK,
+                    "qw3: qwen4exp: hc=%d (lr=%d) ple_layer=%d (%dx%d SSD %.0fMB cache) qsa=%s(comp=%d,budget=%d)\n",
+                    e->model.qwen4.hc_count, e->model.qwen4.hc_low_rank,
+                    e->model.qwen4.ple_layer, e->model.qwen4.ple_n_heads,
+                    e->model.qwen4.ple_head_dim,
+                    (double)e->model.ple_cache.mem_bytes / (1024.0 * 1024.0),
+                    e->model.qwen4.indexer_top_k > 0 ? "on" : "off",
+                    e->model.qwen4.indexer_compress_ratio,
+                    e->model.qwen4.indexer_top_k);
+        } else {
+            qw3_log(stderr, QW3_LOG_OK,
+                    "qw3: qwen4exp: hc=%d (lr=%d) ple_layer=%d (%dx%d CPU mmap) qsa=%s(comp=%d,budget=%d)\n",
+                    e->model.qwen4.hc_count, e->model.qwen4.hc_low_rank,
+                    e->model.qwen4.ple_layer, e->model.qwen4.ple_n_heads,
+                    e->model.qwen4.ple_head_dim,
+                    e->model.qwen4.indexer_top_k > 0 ? "on" : "off",
+                    e->model.qwen4.indexer_compress_ratio,
+                    e->model.qwen4.indexer_top_k);
+        }
     }
 }
 
