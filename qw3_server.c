@@ -768,6 +768,7 @@ typedef struct {
     qw3_think_mode default_think;
     float default_think_effort;
     bool default_think_effort_set;
+    int default_think_budget;
     float default_temp;
     float default_top_p;
     int default_top_k;
@@ -2106,6 +2107,7 @@ typedef struct {
     qw3_think_mode think_mode;
     float think_effort;
     bool think_effort_set;
+    int think_budget;
     char *stops[QW3_SRV_MAX_STOPS];
     size_t stop_lens[QW3_SRV_MAX_STOPS];
     int n_stops;
@@ -2144,10 +2146,11 @@ static void parse_req_params(const srv_config *cfg, const jval *body, req_params
     const jval *tools = jobj_get(body, "tools");
     p->has_tools = (tools && tools->type == J_ARR && tools->len > 0);
 
-    /* Thinking mode resolution: reasoning_effort / think_effort / enable_thinking / chat_template_kwargs */
+    /* Thinking mode resolution: reasoning_effort / think_effort / think_budget / enable_thinking / chat_template_kwargs */
     p->think_mode = cfg->default_think;
     p->think_effort = cfg->default_think_effort;
     p->think_effort_set = cfg->default_think_effort_set;
+    p->think_budget = cfg->default_think_budget;
     const jval *ctk = jobj_get(body, "chat_template_kwargs");
     const jval *re_val = jobj_get(ctk, "reasoning_effort");
     if (!re_val) re_val = jobj_get(body, "reasoning_effort");
@@ -2220,6 +2223,14 @@ static void parse_req_params(const srv_config *cfg, const jval *body, req_params
                 p->think_effort_set = false;
             }
         }
+    }
+    const jval *tb = jobj_get(ctk, "think_budget");
+    if (!tb) tb = jobj_get(ctk, "thinking_budget");
+    if (!tb) tb = jobj_get(body, "think_budget");
+    if (!tb) tb = jobj_get(body, "thinking_budget");
+    if (!tb) tb = jobj_get(jobj_get(body, "thinking"), "budget_tokens");
+    if (tb && tb->type == J_NUM && isfinite(tb->num) && tb->num >= 0.0) {
+        p->think_budget = (int)tb->num;
     }
 
     /* Stop sequences */
@@ -2398,6 +2409,19 @@ static void handle_chat_completions(srv_state *srv, int fd, const jval *body) {
     memset(&tool_calls, 0, sizeof(tool_calls));
 
     int gen_tokens = 0;
+    int think_tokens = 0;
+    int forced_close[8];
+    int forced_close_len = 0;
+    int forced_close_pos = 0;
+    bool think_budget_closed = false;
+    int eff_think_budget = p.think_budget;
+    if (eff_think_budget > 0 && max_gen > 0) {
+        int reserve = max_gen >= 512 ? 256 : (max_gen / 3);
+        if (reserve < 16 && max_gen > 24) reserve = 16;
+        if (max_gen > reserve && eff_think_budget > max_gen - reserve) {
+            eff_think_budget = max_gen - reserve;
+        }
+    }
     bool ended_at_eos = false;
     const char *finish_reason = "length";
     bool stream_ok = true;
@@ -2408,13 +2432,61 @@ static void handle_chat_completions(srv_state *srv, int fd, const jval *body) {
             stream_ok = false;
             break;
         }
-        int tok = sample_next_token(slot->session, &p, &rng, &recent);
+        int tok = -1;
+        bool is_forced_close = false;
+        if (forced_close_pos < forced_close_len) {
+            tok = forced_close[forced_close_pos++];
+            is_forced_close = true;
+        } else if (eff_think_budget > 0 && !think_budget_closed &&
+                   think_tokens >= eff_think_budget) {
+            if (srv->is_inkling) {
+                if (ink_state == INK_THINK &&
+                    srv->ink_end >= 0 && srv->ink_model >= 0 && srv->ink_text >= 0) {
+                    forced_close[0] = srv->ink_end;
+                    forced_close[1] = srv->ink_model;
+                    forced_close[2] = srv->ink_text;
+                    forced_close_len = 3;
+                    forced_close_pos = 0;
+                    think_budget_closed = true;
+                    tok = forced_close[forced_close_pos++];
+                    is_forced_close = true;
+                }
+            } else if (qwen4) {
+                if (qwen_in_think && qwen4_think_close >= 0) {
+                    forced_close[0] = qwen4_think_close;
+                    forced_close_len = 1;
+                    forced_close_pos = 0;
+                    think_budget_closed = true;
+                    tok = forced_close[forced_close_pos++];
+                    is_forced_close = true;
+                }
+            } else if (qwen_in_think) {
+                qw3_tokens close_toks = {0};
+                qw3_tokenize_rendered_chat(srv->engine, "</think>", &close_toks);
+                if (close_toks.len > 0 &&
+                    close_toks.len <= (int)(sizeof(forced_close) / sizeof(forced_close[0]))) {
+                    memcpy(forced_close, close_toks.v,
+                           (size_t)close_toks.len * sizeof(forced_close[0]));
+                    forced_close_len = close_toks.len;
+                    forced_close_pos = 0;
+                    think_budget_closed = true;
+                    tok = forced_close[forced_close_pos++];
+                    is_forced_close = true;
+                }
+                qw3_tokens_free(&close_toks);
+            }
+        }
+        if (!is_forced_close) {
+            tok = sample_next_token(slot->session, &p, &rng, &recent);
+        }
         if (tok < 0) {
             finish_reason = "stop";
             break;
         }
         gen_tokens++;
-        qw3_tokens_push(&recent, tok);
+        if (!is_forced_close) {
+            qw3_tokens_push(&recent, tok);
+        }
         qw3_tokens_push(&gen_raw, tok);
 
         if (tok == eos_id) {
@@ -2544,6 +2616,13 @@ static void handle_chat_completions(srv_state *srv, int fd, const jval *body) {
         }
         free(tstr);
 
+        if (!is_forced_close) {
+            const bool in_think_now = srv->is_inkling
+                ? (ink_state == INK_THINK)
+                : qwen_in_think;
+            if (in_think_now) think_tokens++;
+        }
+
         /* Flush safe UTF-8 reasoning_content */
         if (pending_reasoning.len > 0) {
             size_t safe = utf8_complete_prefix(pending_reasoning.p, pending_reasoning.len);
@@ -2667,21 +2746,24 @@ static void handle_chat_completions(srv_state *srv, int fd, const jval *body) {
     }
     pthread_mutex_unlock(&srv->infer_lock);
 
+    bool truncated_tool_call = (qwen4 && qwen4_in_tool) || (srv->is_inkling && ink_state == INK_CALL);
     if (plan.has_images) {
         fprintf(stderr,
-            "qw3-server: %s slot=%s prompt=%d (cached=%d, prefill=%d @ %.1f tok/s, imgs=%d vis=%.1fms) gen=%d @ %.1f tok/s finish=%s\n",
+            "qw3-server: %s slot=%s prompt=%d (cached=%d, prefill=%d @ %.1f tok/s, imgs=%d vis=%.1fms) gen=%d @ %.1f tok/s finish=%s%s%s\n",
             req_id, slot_name, prompt->len, cached_tokens, prefill_n,
             prefill_ms > 0.0 ? (1000.0 * prefill_n / prefill_ms) : 0.0,
             plan.n_images, plan.vis_encode_ms,
             gen_tokens, gen_ms > 0.0 ? (1000.0 * gen_tokens / gen_ms) : 0.0,
-            finish_reason);
+            finish_reason, think_budget_closed ? " (think_capped)" : "",
+            truncated_tool_call ? " (truncated_tool_call)" : "");
     } else {
         fprintf(stderr,
-            "qw3-server: %s slot=%s prompt=%d (cached=%d, prefill=%d @ %.1f tok/s) gen=%d @ %.1f tok/s finish=%s\n",
+            "qw3-server: %s slot=%s prompt=%d (cached=%d, prefill=%d @ %.1f tok/s) gen=%d @ %.1f tok/s finish=%s%s%s\n",
             req_id, slot_name, prompt->len, cached_tokens, prefill_n,
             prefill_ms > 0.0 ? (1000.0 * prefill_n / prefill_ms) : 0.0,
             gen_tokens, gen_ms > 0.0 ? (1000.0 * gen_tokens / gen_ms) : 0.0,
-            finish_reason);
+            finish_reason, think_budget_closed ? " (think_capped)" : "",
+            truncated_tool_call ? " (truncated_tool_call)" : "");
     }
 
     if (p.stream) {
@@ -3154,14 +3236,15 @@ static void print_usage(void) {
         "  -t, --threads N        CPU helper threads\n"
         "  --warm-weights         Touch mapped weight pages on startup\n"
         "  --nothink              Default thinking mode off (overridable per request)\n"
-        "  --think-effort F       Default Inkling thinking effort level 0.0..0.99\n"
+        "  --think-effort F       Default thinking effort level 0.0..0.99 (Inkling/Qwen4)\n"
+        "  --think-budget N       Default max thinking tokens before closing think (0=off)\n"
         "  --temp N               Default temperature (default: 0.6)\n"
         "  --top-p N              Default top-p (default: 0.95)\n"
         "  --top-k N              Default top-k (default: 40)\n"
         "  --min-p N              Default min-p (default: 0.0)\n"
         "  --repeat-penalty N     Default repetition penalty (default: 1.06)\n"
         "  --repeat-last-n N      Default repetition window (default: 1024)\n"
-        "  --max-tokens N         Default max completion tokens (default: 2048)\n"
+        "  --max-tokens N         Default max completion tokens (default: 8192)\n"
         "  --api-key KEY          Require Authorization: Bearer KEY\n"
         "  -h, --help             Show this help\n");
 }
@@ -3223,7 +3306,7 @@ int main(int argc, char **argv) {
     srv.cfg.default_min_p = 0.0f;
     srv.cfg.default_repeat_penalty = 1.06f;
     srv.cfg.default_repeat_last_n = 1024;
-    srv.cfg.default_max_tokens = 2048;
+    srv.cfg.default_max_tokens = 8192;
 
     const char *ctk = NULL, *ctv = NULL, *kv_alias = NULL;
 
@@ -3282,6 +3365,15 @@ int main(int argc, char **argv) {
             srv.cfg.default_think_effort = effort;
             srv.cfg.default_think_effort_set = true;
             srv.cfg.default_think = (effort <= 0.0f) ? QW3_THINK_NONE : QW3_THINK_ON;
+        } else if (!strcmp(argv[i], "--think-budget") && i + 1 < argc) {
+            const char *val = argv[++i];
+            char *end = NULL;
+            long budget = strtol(val, &end, 10);
+            if (!val[0] || *end || budget < 0 || budget > 1000000) {
+                fprintf(stderr, "qw3-server: --think-budget must be an integer >= 0\n");
+                return 1;
+            }
+            srv.cfg.default_think_budget = (int)budget;
         } else if (!strcmp(argv[i], "--temp") && i + 1 < argc) {
             srv.cfg.default_temp = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--top-p") && i + 1 < argc) {
@@ -3477,6 +3569,12 @@ int main(int argc, char **argv) {
                 qw3_vision_arch(srv.vision), qw3_vision_max_tokens(srv.vision));
     }
 #endif
+    if (srv.cfg.default_think_effort_set) {
+        fprintf(stderr, "  think_effort=%.2f", srv.cfg.default_think_effort);
+    }
+    if (srv.cfg.default_think_budget > 0) {
+        fprintf(stderr, "  think_budget=%d", srv.cfg.default_think_budget);
+    }
     fprintf(stderr, "\n");
     fprintf(stderr,
         "qw3-server: endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, "
