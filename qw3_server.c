@@ -1168,10 +1168,42 @@ static const char *lookup_tool_name_by_id(const jval *messages, size_t upto, con
     return NULL;
 }
 
+static uint64_t fnv1a_update_trimmed(uint64_t h, const char *s, size_t len) {
+    if (!s || len == 0) return h;
+    size_t start = 0;
+    while (start < len && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n'))
+        start++;
+    size_t end = len;
+    while (end > start && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n'))
+        end--;
+    if (end > start) h = fnv1a_update(h, s + start, end - start);
+    return h;
+}
+
+static uint64_t fnv1a_update_json_canon(uint64_t h, const char *s, size_t len) {
+    if (!s || len == 0) return h;
+    bool in_str = false;
+    bool esc = false;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (in_str) {
+            h = fnv1a_update(h, &c, 1);
+            if (esc) esc = false;
+            else if (c == '\\') esc = true;
+            else if (c == '"') in_str = false;
+        } else {
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+            h = fnv1a_update(h, &c, 1);
+            if (c == '"') in_str = true;
+        }
+    }
+    return h;
+}
+
 static uint64_t hash_asst_turn_json(const strbuf *content, const jval *tcs) {
     uint64_t h = 14695981039346656037ull;
     if (content && content->p && content->len > 0)
-        h = fnv1a_update(h, content->p, content->len);
+        h = fnv1a_update_trimmed(h, content->p, content->len);
     h = fnv1a_update(h, "\x01", 1);
     if (tcs && tcs->type == J_ARR) {
         for (size_t j = 0; j < tcs->len; j++) {
@@ -1181,8 +1213,8 @@ static uint64_t hash_asst_turn_json(const strbuf *content, const jval *tcs) {
             const jval *av = fn ? jobj_get(fn, "arguments") : jobj_get(tc, "arguments");
             if (nm) h = fnv1a_update(h, nm, strlen(nm));
             h = fnv1a_update(h, "\x02", 1);
-            if (av && av->type == J_STR) h = fnv1a_update(h, av->str, av->str_len);
-            else if (av && av->raw && av->raw_len > 0) h = fnv1a_update(h, av->raw, av->raw_len);
+            if (av && av->type == J_STR) h = fnv1a_update_json_canon(h, av->str, av->str_len);
+            else if (av && av->raw && av->raw_len > 0) h = fnv1a_update_json_canon(h, av->raw, av->raw_len);
             h = fnv1a_update(h, "\x03", 1);
         }
     }
@@ -1192,14 +1224,14 @@ static uint64_t hash_asst_turn_json(const strbuf *content, const jval *tcs) {
 static uint64_t hash_asst_turn_gen(const strbuf *content, const srv_tool_call_list *tcs) {
     uint64_t h = 14695981039346656037ull;
     if (content && content->p && content->len > 0)
-        h = fnv1a_update(h, content->p, content->len);
+        h = fnv1a_update_trimmed(h, content->p, content->len);
     h = fnv1a_update(h, "\x01", 1);
     if (tcs) {
         for (int j = 0; j < tcs->count; j++) {
             h = fnv1a_update(h, tcs->calls[j].name, strlen(tcs->calls[j].name));
             h = fnv1a_update(h, "\x02", 1);
             if (tcs->calls[j].arguments)
-                h = fnv1a_update(h, tcs->calls[j].arguments, strlen(tcs->calls[j].arguments));
+                h = fnv1a_update_json_canon(h, tcs->calls[j].arguments, strlen(tcs->calls[j].arguments));
             h = fnv1a_update(h, "\x03", 1);
         }
     }
@@ -1271,6 +1303,7 @@ typedef struct {
     bool has_images;
     int n_images;
     double vis_encode_ms;
+    int asst_prefix_start; /* token index before final assistant generation prefix */
 } srv_prompt_plan;
 
 static void srv_prompt_plan_free(srv_prompt_plan *pl) {
@@ -1676,6 +1709,7 @@ static bool encode_openai_chat_plan(srv_state *srv, const jval *messages, const 
             }
             sb_free(&content);
         }
+        plan->asst_prefix_start = out->len;
         return srv_plan_flush_text(plan, text_start);
     }
 
@@ -1754,14 +1788,16 @@ static bool encode_openai_chat_plan(srv_state *srv, const jval *messages, const 
             }
         } else if (strcmp(role, "assistant") == 0) {
             const jval *tcs = jobj_get(m, "tool_calls");
-            if (is_qwen4) {
+            if (try_splice_cached_asst(srv, out, &content, tcs)) {
+                /* Exact cached session tokens spliced (through <|im_end|>).
+                 * Append trailing newline matching qw3_chat_append_assistant_end(). */
+                qw3_tokenize_text(srv->engine, "\n", out);
+            } else if (is_qwen4) {
                 if (!append_qwen4_assistant(srv, out, m, content.p)) {
                     sb_free(&content);
                     snprintf(err, errlen, "invalid Qwen4 assistant tool call history");
                     return false;
                 }
-            } else if (try_splice_cached_asst(srv, out, &content, tcs)) {
-                /* Exact cached session tokens spliced for 100% KV prefix reuse */
             } else {
                 if (tcs && tcs->type == J_ARR && tcs->len > 0) {
                     for (size_t j = 0; j < tcs->len; j++) {
@@ -1788,6 +1824,7 @@ static bool encode_openai_chat_plan(srv_state *srv, const jval *messages, const 
         }
         sb_free(&content);
     }
+    plan->asst_prefix_start = out->len;
     qw3_chat_append_assistant_prefix(srv->engine, out, think_mode);
     return srv_plan_flush_text(plan, text_start);
 }
@@ -2753,14 +2790,18 @@ static void handle_chat_completions(srv_state *srv, int fd, const jval *body) {
         }
     }
 
-    /* Record exact generated tokens for seamless multi-turn KV prefix reuse */
-    if (srv->is_inkling && ended_at_eos && gen_tokens > 0 &&
+    /* Record exact generated tokens for seamless multi-turn KV prefix reuse (Inkling, Qwen4, Qwen3) */
+    if (ended_at_eos && gen_tokens > 0 &&
         slot->n_cached_turns < QW3_SRV_MAX_CACHED_TURNS &&
-        gen_raw.len == gen_tokens) {
+        gen_raw.len == gen_tokens &&
+        plan.asst_prefix_start >= 0 && plan.asst_prefix_start <= prompt->len) {
         cached_asst_turn *ct = &slot->cached_turns[slot->n_cached_turns++];
         memset(ct, 0, sizeof(*ct));
-        ct->prompt_end = prompt->len;
+        ct->prompt_end = plan.asst_prefix_start;
         ct->turn_hash = hash_asst_turn_gen(&full_content, &tool_calls);
+        for (int k = plan.asst_prefix_start; k < prompt->len; k++) {
+            qw3_tokens_push(&ct->raw_tokens, prompt->v[k]);
+        }
         for (int k = 0; k < gen_raw.len; k++) {
             qw3_tokens_push(&ct->raw_tokens, gen_raw.v[k]);
         }
