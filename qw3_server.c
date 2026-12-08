@@ -2414,6 +2414,7 @@ static void handle_chat_completions(srv_state *srv, int fd, const jval *body) {
     int forced_close_len = 0;
     int forced_close_pos = 0;
     bool think_budget_closed = false;
+    int ink_think_closes = 0;
     int eff_think_budget = p.think_budget;
     if (eff_think_budget > 0 && max_gen > 0) {
         int reserve = max_gen >= 512 ? 256 : (max_gen / 3);
@@ -2426,6 +2427,7 @@ static void handle_chat_completions(srv_state *srv, int fd, const jval *body) {
     const char *finish_reason = "length";
     bool stream_ok = true;
     double tg0 = srv_now_ms();
+    double last_sse_ms = tg0;
 
     for (int step = 0; step < max_gen; step++) {
         if (client_disconnected(fd)) {
@@ -2437,15 +2439,22 @@ static void handle_chat_completions(srv_state *srv, int fd, const jval *body) {
         if (forced_close_pos < forced_close_len) {
             tok = forced_close[forced_close_pos++];
             is_forced_close = true;
-        } else if (eff_think_budget > 0 && !think_budget_closed &&
-                   think_tokens >= eff_think_budget) {
+        } else if (eff_think_budget > 0 && think_tokens >= eff_think_budget &&
+                   (!think_budget_closed || (srv->is_inkling && ink_think_closes == 1))) {
             if (srv->is_inkling) {
                 if (ink_state == INK_THINK &&
                     srv->ink_end >= 0 && srv->ink_model >= 0 && srv->ink_text >= 0) {
                     forced_close[0] = srv->ink_end;
                     forced_close[1] = srv->ink_model;
-                    forced_close[2] = srv->ink_text;
-                    forced_close_len = 3;
+                    if (p.has_tools && ink_think_closes == 0) {
+                        /* Let Inkling enter INK_SPEAKER so it can emit a tool call directly */
+                        forced_close_len = 2;
+                        ink_think_closes = 1;
+                    } else {
+                        forced_close[2] = srv->ink_text;
+                        forced_close_len = 3;
+                        ink_think_closes = 2;
+                    }
                     forced_close_pos = 0;
                     think_budget_closed = true;
                     tok = forced_close[forced_close_pos++];
@@ -2539,6 +2548,7 @@ static void handle_chat_completions(srv_state *srv, int fd, const jval *body) {
                         stream_ok = sse_send_chat_delta(fd, req_id, created, srv->cfg.model_alias,
                                                         NULL, NULL, 0, NULL, 0,
                                                         tc, tool_calls.count, NULL);
+                        last_sse_ms = srv_now_ms();
                     }
                     tool_calls.count++;
                 }
@@ -2579,9 +2589,11 @@ static void handle_chat_completions(srv_state *srv, int fd, const jval *body) {
                     snprintf(call->id, sizeof(call->id), "call_%llu_%d",
                              (unsigned long long)rseq, idx);
                     tool_calls.count++;
-                    if (p.stream)
+                    if (p.stream) {
                         stream_ok = sse_send_chat_delta(fd, req_id, created, srv->cfg.model_alias,
                             NULL, NULL, 0, NULL, 0, call, idx, NULL);
+                        last_sse_ms = srv_now_ms();
+                    }
                 }
             } else if (qwen4_in_tool) {
                 sb_append_n(&qwen4_tool, tstr, tlen);
@@ -2633,6 +2645,7 @@ static void handle_chat_completions(srv_state *srv, int fd, const jval *body) {
                                                     NULL, NULL, 0,
                                                     pending_reasoning.p, safe,
                                                     NULL, 0, NULL);
+                    last_sse_ms = srv_now_ms();
                 }
                 memmove(pending_reasoning.p, pending_reasoning.p + safe,
                         pending_reasoning.len - safe + 1);
@@ -2662,12 +2675,20 @@ static void handle_chat_completions(srv_state *srv, int fd, const jval *body) {
                         stream_ok = sse_send_chat_delta(fd, req_id, created, srv->cfg.model_alias,
                                                         NULL, pending_content.p, safe,
                                                         NULL, 0, NULL, 0, NULL);
+                        last_sse_ms = srv_now_ms();
                     }
                     memmove(pending_content.p, pending_content.p + safe,
                             pending_content.len - safe + 1);
                     pending_content.len -= safe;
                 }
             }
+        }
+
+        /* Prevent HTTP client idle body timeouts (e.g. undici UND_ERR_BODY_TIMEOUT)
+         * while buffering long tool_call JSON payloads (condense / respond / write_file). */
+        if (p.stream && stream_ok && (srv_now_ms() - last_sse_ms) >= 5000.0) {
+            stream_ok = send_all(fd, ": keep-alive\n\n", 14);
+            last_sse_ms = srv_now_ms();
         }
 
         if (!stream_ok) break;
