@@ -4790,8 +4790,8 @@ kernel void qw3_q4_moe_down_prefill_reduce_id(
 }
 
 #ifdef QW3_METAL_HAS_TENSOR
-/* Metal 4 MPP mapped prefill gate+up+SwiGLU: parallel gate+up dequant (1 barrier/K-step), shmem = 16384 B */
-template<uint TYPE>
+/* Metal 4 MPP mapped prefill gate+up+SwiGLU: parallel gate+up dequant (2 barriers/K-step), shmem = 16384 B (NR1=32) / 9216 B (NR1=16) */
+template<uint TYPE, int NR1>
 kernel void qw3_q4_moe_gate_up_swiglu_mapped_mpp_id(
     constant qw3_moe_prefill_batch_args &args [[buffer(0)]],
     device const uchar *gate_weights [[buffer(1)]],
@@ -4814,7 +4814,6 @@ kernel void qw3_q4_moe_gate_up_swiglu_mapped_mpp_id(
     threadgroup half *sb   = (threadgroup half *)(shmem + 8192);
     threadgroup float *sc  = (threadgroup float *)shmem;
     constexpr int NR0 = 64;
-    constexpr int NR1 = 32;
     constexpr int NK  = 32;
     constexpr int NL1 = NK / 8;
     uint r0u = group.y * NR0;
@@ -4836,10 +4835,10 @@ kernel void qw3_q4_moe_gate_up_swiglu_mapped_mpp_id(
     const uint map_base = expert * args.n_tokens + r1u;
     auto tAg = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa_g, dextents<int32_t, 2>(NK, NR0));
     auto tAu = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa_u, dextents<int32_t, 2>(NK, NR0));
-    auto tB  = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sb,   dextents<int32_t, 2>(NR1, NK));
+    auto tB  = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sb,   dextents<int32_t, 2>(NK, NR1));
     matmul2d<matmul2d_descriptor(NR1, NR0, NK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroups<4>> mm;
-    auto cGate = mm.get_destination_cooperative_tensor<decltype(tAg), decltype(tB), float>();
-    auto cUp   = mm.get_destination_cooperative_tensor<decltype(tAu), decltype(tB), float>();
+    auto cGate = mm.template get_destination_cooperative_tensor<decltype(tAg), decltype(tB), float>();
+    auto cUp   = mm.template get_destination_cooperative_tensor<decltype(tAu), decltype(tB), float>();
     const uint64_t row_off = uint64_t(expert) * uint64_t(args.iq3_expert_bytes)
                            + uint64_t(row) * uint64_t(args.iq3_row_bytes);
     device const uchar *wrow = (is_up ? up_weights : gate_weights) + row_off;
@@ -4852,8 +4851,10 @@ kernel void qw3_q4_moe_gate_up_swiglu_mapped_mpp_id(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         qw3_q4_dequant_32_sa4<TYPE>(wrow, loop_k, grid16, signs, iq3s_kgrid, sa4);
         device const float4 *x4 = (device const float4 *)(x_base + uint64_t(loop_k));
-        sb4[0] = half4(x4[0]);
-        sb4[1] = half4(x4[1]);
+        if (tid < NR1 * NL1) {
+            sb4[0] = half4(x4[0]);
+            sb4[1] = half4(x4[1]);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         auto sB  = tB.slice(0, 0);
         auto sAg = tAg.slice(0, 0);
@@ -4889,8 +4890,8 @@ kernel void qw3_q4_moe_gate_up_swiglu_mapped_mpp_id(
     }
 }
 
-/* Metal 4 MPP mapped prefill down: shmem = 8192 B */
-template<uint TYPE>
+/* Metal 4 MPP mapped prefill down: shmem = 8192 B (NR1=32) / 5120 B (NR1=16) */
+template<uint TYPE, int NR1>
 kernel void qw3_q4_moe_down_mapped_mpp_id(
     constant qw3_moe_prefill_batch_args &args [[buffer(0)]],
     device const uchar *weights [[buffer(1)]],
@@ -4911,9 +4912,11 @@ kernel void qw3_q4_moe_down_mapped_mpp_id(
     threadgroup half *sb  = (threadgroup half *)(shmem + 4096);
     threadgroup float *sc = (threadgroup float *)shmem;
     constexpr int NR0 = 64;
-    constexpr int NR1 = 32;
     constexpr int NK  = 32;
     constexpr int NL1 = NK / 8;
+    /* For NR1=16, assign sb loads to simdgroups 2..3 (tid 64..127) so weight
+       dequantization (tid 0..63) and activation loads overlap in parallel. */
+    constexpr int B_TID_BASE = (NR1 == 16) ? 64 : 0;
     uint r0u = group.y * NR0;
     uint expert = group.z;
     uint r1u = group.x * NR1;
@@ -4927,27 +4930,31 @@ kernel void qw3_q4_moe_down_mapped_mpp_id(
     int nr0 = int(min(uint(NR0), args.n_embd - r0u));
     int nr1 = int(min(uint(NR1), count - r1u));
     const int lr0 = min(int(tid & 63u), nr0 - 1);
-    const int lr1 = min(int(tid) / NL1, nr1 - 1);
+    const int b_tid = max(0, int(tid) - B_TID_BASE);
+    const int lr1 = min(b_tid / NL1, nr1 - 1);
     const uint row = r0u + uint(lr0);
     const uint map_base = expert * args.n_tokens + r1u;
     auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa, dextents<int32_t, 2>(NK, NR0));
-    auto tB = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sb, dextents<int32_t, 2>(NR1, NK));
+    auto tB = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sb, dextents<int32_t, 2>(NK, NR1));
     matmul2d<matmul2d_descriptor(NR1, NR0, NK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroups<4>> mm;
-    auto cT = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    auto cT = mm.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
     device const uchar *wrow = weights + uint64_t(expert) * uint64_t(args.down_expert_bytes)
                              + uint64_t(row) * uint64_t(args.down_row_bytes);
     threadgroup half4 *sa4 = (threadgroup half4 *)(sa + int(tid) * NK);
-    const int pid_b = pair_ids[map_base + uint(lr1)];
-    device const float *hidden_base = mid + uint64_t(uint(pid_b)) * uint64_t(args.n_ff) + uint64_t((uint(tid) & 3u) * 8u);
-    threadgroup half4 *sb4 = (threadgroup half4 *)(sb + NK * (int(tid) >> 2) + 8 * (int(tid) & 3));
+    const bool load_b = int(tid) >= B_TID_BASE && int(tid) < B_TID_BASE + NR1 * NL1;
+    const int pid_b = load_b ? pair_ids[map_base + uint(lr1)] : 0;
+    device const float *hidden_base = mid + uint64_t(uint(pid_b)) * uint64_t(args.n_ff) + uint64_t((uint(b_tid) & 3u) * 8u);
+    threadgroup half4 *sb4 = (threadgroup half4 *)(sb + NK * (b_tid >> 2) + 8 * (b_tid & 3));
     for (uint loop_k = 0u; loop_k < args.n_ff; loop_k += NK) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < 64u) {
             qw3_q4_dequant_32_sa4<TYPE>(wrow, loop_k, grid16, signs, iq3s_kgrid, sa4);
         }
-        device const float4 *h4 = (device const float4 *)(hidden_base + uint64_t(loop_k));
-        sb4[0] = half4(h4[0]);
-        sb4[1] = half4(h4[1]);
+        if (load_b) {
+            device const float4 *h4 = (device const float4 *)(hidden_base + uint64_t(loop_k));
+            sb4[0] = half4(h4[0]);
+            sb4[1] = half4(h4[1]);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         auto sA = tA.slice(0, 0);
         auto sB = tB.slice(0, 0);
@@ -4973,15 +4980,18 @@ kernel void qw3_q4_moe_down_mapped_mpp_id(
 #endif
 
 #ifdef QW3_METAL_HAS_TENSOR
-#define QW3_INST_Q4_MOE_MPP(T) \
-    template [[host_name("qw3_q4_moe_gu_mpp_t" #T)]] kernel void qw3_q4_moe_gate_up_swiglu_mapped_mpp_id<T##u>( \
+#define QW3_INST_Q4_MOE_MPP_TILE(T, N, SUFFIX) \
+    template [[host_name("qw3_q4_moe_gu_mpp" SUFFIX "_t" #T)]] kernel void qw3_q4_moe_gate_up_swiglu_mapped_mpp_id<T##u, N>( \
         constant qw3_moe_prefill_batch_args &, device const uchar *, device const uchar *, device const float *, device float *, \
         device const uint *, device const int *, device const uint *, device const float *, \
         device const ushort *, device const uchar *, device const uchar *, threadgroup char *, uint3, ushort, ushort); \
-    template [[host_name("qw3_q4_moe_dn_mpp_t" #T)]] kernel void qw3_q4_moe_down_mapped_mpp_id<T##u>( \
+    template [[host_name("qw3_q4_moe_dn_mpp" SUFFIX "_t" #T)]] kernel void qw3_q4_moe_down_mapped_mpp_id<T##u, N>( \
         constant qw3_moe_prefill_batch_args &, device const uchar *, device const float *, device float *, \
         device const uint *, device const int *, device const float *, device const uint *, \
         device const ushort *, device const uchar *, device const uchar *, threadgroup char *, uint3, ushort, ushort);
+#define QW3_INST_Q4_MOE_MPP(T) \
+    QW3_INST_Q4_MOE_MPP_TILE(T, 32, "") \
+    QW3_INST_Q4_MOE_MPP_TILE(T, 16, "16")
 #else
 #define QW3_INST_Q4_MOE_MPP(T)
 #endif

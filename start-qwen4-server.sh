@@ -16,5 +16,5 @@ MODEL="$root/../../models/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf"
 # QW3_Q4_CPU_MOE_LAYERS=8; for 64k (--ctx 65536), QW3_Q4_CPU_MOE_LAYERS=3.
 export QW3_Q4_CPU_MOE_LAYERS="${QW3_Q4_CPU_MOE_LAYERS:-4}"
 exec ./qw3-server --metal --kv-q8 --ctx 131072 --aux-ctx 0 --port 8080 \
-    --think-effort 0.2 --think-budget 1536 --max-tokens 8192 \
+    --think-effort 0.2 --think-budget 1536 --max-tokens 18192 \
     -m "$MODEL" "$@"

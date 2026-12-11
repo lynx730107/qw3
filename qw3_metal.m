@@ -220,6 +220,7 @@ static id<MTLComputePipelineState> g_moe_iq3_s_prefill_batch_pipeline;
 static id<MTLComputePipelineState> g_moe_down_iq4_xs_prefill_reduce_pipeline;
 static id<MTLComputePipelineState> g_moe_down_q6_k_prefill_reduce_pipeline;
 static id<MTLComputePipelineState> g_moe_topk_expert_map_pipeline;
+static id<MTLComputePipelineState> g_q4_moe_map16_pipeline;
 static id<MTLComputePipelineState> g_moe_iq3_s_prefill_mapped_pipeline;
 static id<MTLComputePipelineState> g_moe_iq3_s_prefill_mapped_mpp_pipeline;
 static id<MTLComputePipelineState> g_moe_iq3_s_prefill_pair_mapped_pipeline;
@@ -346,7 +347,9 @@ static NSDictionary<NSNumber *, id<MTLComputePipelineState>> *g_q4_moe_dn_by_typ
 static NSDictionary<NSNumber *, id<MTLComputePipelineState>> *g_q4_moe_gu_pf_by_type;
 static NSDictionary<NSNumber *, id<MTLComputePipelineState>> *g_q4_moe_dn_pf_by_type;
 static NSDictionary<NSNumber *, id<MTLComputePipelineState>> *g_q4_moe_gu_mpp_by_type;
+static NSDictionary<NSNumber *, id<MTLComputePipelineState>> *g_q4_moe_gu_mpp16_by_type;
 static NSDictionary<NSNumber *, id<MTLComputePipelineState>> *g_q4_moe_dn_mpp_by_type;
+static NSDictionary<NSNumber *, id<MTLComputePipelineState>> *g_q4_moe_dn_mpp16_by_type;
 static id<MTLComputePipelineState> g_q4_qsa_pool_blocks_pipeline;
 static id<MTLComputePipelineState> g_q4_qsa_save_tail_pipeline;
 static id<MTLComputePipelineState> g_q4_qsa_norm_rope_q_pipeline;
@@ -3232,13 +3235,19 @@ static int qw3_metal_compile_kernels(void) {
     QW3_LOAD_Q4_PIPE(g_q4_gqa_sparse_attend_inner_pipeline, "qw3_q4_gqa_sparse_attend_inner");
 #undef QW3_LOAD_Q4_PIPE
     {
+        if (g_metal4_tensor_api_enabled) {
+            fn = [g_library newFunctionWithName:@"qw3_moe_topk_expert_map_n16"];
+            if (fn) g_q4_moe_map16_pipeline = [g_device newComputePipelineStateWithFunction:fn error:&error];
+        }
         static const uint32_t kQ4MoeTypes[] = {16u, 17u, 18u, 19u, 21u, 22u, 29u};
         NSMutableDictionary<NSNumber *, id<MTLComputePipelineState>> *guMap = [NSMutableDictionary new];
         NSMutableDictionary<NSNumber *, id<MTLComputePipelineState>> *dnMap = [NSMutableDictionary new];
         NSMutableDictionary<NSNumber *, id<MTLComputePipelineState>> *guPfMap = [NSMutableDictionary new];
         NSMutableDictionary<NSNumber *, id<MTLComputePipelineState>> *dnPfMap = [NSMutableDictionary new];
         NSMutableDictionary<NSNumber *, id<MTLComputePipelineState>> *guMppMap = [NSMutableDictionary new];
+        NSMutableDictionary<NSNumber *, id<MTLComputePipelineState>> *guMpp16Map = [NSMutableDictionary new];
         NSMutableDictionary<NSNumber *, id<MTLComputePipelineState>> *dnMppMap = [NSMutableDictionary new];
+        NSMutableDictionary<NSNumber *, id<MTLComputePipelineState>> *dnMpp16Map = [NSMutableDictionary new];
         for (size_t i = 0; i < sizeof(kQ4MoeTypes) / sizeof(kQ4MoeTypes[0]); i++) {
             const uint32_t t = kQ4MoeTypes[i];
             id<MTLFunction> f = nil;
@@ -3254,8 +3263,12 @@ static int qw3_metal_compile_kernels(void) {
             if (g_metal4_tensor_api_enabled) {
                 if ((f = [g_library newFunctionWithName:[NSString stringWithFormat:@"qw3_q4_moe_gu_mpp_t%u", t]]) &&
                     (p = [g_device newComputePipelineStateWithFunction:f error:&error])) guMppMap[@(t)] = p;
+                if ((f = [g_library newFunctionWithName:[NSString stringWithFormat:@"qw3_q4_moe_gu_mpp16_t%u", t]]) &&
+                    (p = [g_device newComputePipelineStateWithFunction:f error:&error])) guMpp16Map[@(t)] = p;
                 if ((f = [g_library newFunctionWithName:[NSString stringWithFormat:@"qw3_q4_moe_dn_mpp_t%u", t]]) &&
                     (p = [g_device newComputePipelineStateWithFunction:f error:&error])) dnMppMap[@(t)] = p;
+                if ((f = [g_library newFunctionWithName:[NSString stringWithFormat:@"qw3_q4_moe_dn_mpp16_t%u", t]]) &&
+                    (p = [g_device newComputePipelineStateWithFunction:f error:&error])) dnMpp16Map[@(t)] = p;
             }
         }
         g_q4_moe_gu_by_type = guMap;
@@ -3263,7 +3276,9 @@ static int qw3_metal_compile_kernels(void) {
         g_q4_moe_gu_pf_by_type = guPfMap;
         g_q4_moe_dn_pf_by_type = dnPfMap;
         g_q4_moe_gu_mpp_by_type = guMppMap;
+        g_q4_moe_gu_mpp16_by_type = guMpp16Map;
         g_q4_moe_dn_mpp_by_type = dnMppMap;
+        g_q4_moe_dn_mpp16_by_type = dnMpp16Map;
     }
     fn = [g_library newFunctionWithName:@"qw3_deltanet_fused_gdn_cache64_sigmoid"];
     if (fn) {
@@ -6650,8 +6665,9 @@ static int qw3_metal_session_ensure_moe_map_buffers(QW3MetalSessionObj *obj,
     const uint64_t counts_bytes = (uint64_t)n_expert * sizeof(uint32_t);
     const uint64_t pair_ids_bytes =
         (uint64_t)n_expert * (uint64_t)n_tokens * sizeof(int32_t);
+    // The smallest mapped expert tile covers 16 token/expert pairs.
     const uint64_t block_ids_bytes =
-        (uint64_t)n_expert * (uint64_t)((n_tokens + 31u) / 32u) *
+        (uint64_t)n_expert * (uint64_t)((n_tokens + 15u) / 16u) *
         sizeof(uint32_t);
     const uint64_t block_count_bytes = sizeof(uint32_t);
     const uint64_t dispatch_bytes = 3u * sizeof(uint32_t);
@@ -8037,6 +8053,13 @@ int qw3_metal_session_batch_matmul_quant_x1_to_scratch(
                                              "dense quant batch matmul");
 }
 
+static int qw3_metal_try_encode_float_mpp_on_cb(
+    id<MTLCommandBuffer> cb, id<MTLBuffer> wbuf, NSUInteger woff,
+    id<MTLBuffer> xbuf, NSUInteger xoff, id<MTLBuffer> outbuf, NSUInteger outoff,
+    uint32_t n_tokens, uint32_t n_in, uint32_t n_out,
+    uint32_t in_offset, uint32_t in_stride,
+    uint32_t out_offset, uint32_t out_stride, uint32_t type);
+
 static int qw3_metal_encode_bf16_rows(
     id<MTLCommandBuffer> cb, uint64_t tensor_offset,
     uint32_t n_tokens, uint32_t n_in, uint32_t n_out,
@@ -8048,6 +8071,14 @@ static int qw3_metal_encode_bf16_rows(
     uint64_t inner = 0;
     id<MTLBuffer> wb = qw3_metal_model_view_for(tensor_offset, weight_bytes, &inner);
     if (!wb) return 0;
+    // Amortize MPP setup over longer prefills. Keep decode and short batches
+    // on the FP32 row reduction, including non-aligned views of BF16 weights.
+    if (n_tokens >= 128u && (inner % 8u) == 0u &&
+        getenv("QW3_Q4_BF16_MPP_DISABLE") == NULL &&
+        qw3_metal_try_encode_float_mpp_on_cb(
+            cb, wb, (NSUInteger)inner, src, 0, dst, 0, n_tokens, n_in, n_out,
+            in_offset, in_stride, out_offset, out_stride, 30u)) return 1;
+
     struct {
         uint32_t n_tokens, n_in, n_out, in_stride, out_stride, out_offset;
     } args = { n_tokens, n_in, n_out, in_stride, out_stride, out_offset };
@@ -17635,6 +17666,7 @@ void qw3_metal_cleanup(void) {
     g_moe_down_iq4_xs_prefill_reduce_pipeline = nil;
     g_moe_down_q6_k_prefill_reduce_pipeline = nil;
     g_moe_topk_expert_map_pipeline = nil;
+    g_q4_moe_map16_pipeline = nil;
     g_moe_iq3_s_prefill_mapped_pipeline = nil;
     g_moe_iq3_s_prefill_mapped_mpp_pipeline = nil;
     g_moe_iq3_s_prefill_pair_mapped_pipeline = nil;
@@ -17767,7 +17799,9 @@ void qw3_metal_cleanup(void) {
     g_q4_moe_gu_pf_by_type = nil;
     g_q4_moe_dn_pf_by_type = nil;
     g_q4_moe_gu_mpp_by_type = nil;
+    g_q4_moe_gu_mpp16_by_type = nil;
     g_q4_moe_dn_mpp_by_type = nil;
+    g_q4_moe_dn_mpp16_by_type = nil;
     g_q4_qsa_pool_blocks_pipeline = nil;
     g_q4_qsa_save_tail_pipeline = nil;
     g_q4_qsa_norm_rope_q_pipeline = nil;
@@ -20518,8 +20552,17 @@ int qw3_metal_session_q4_batch_sparse_moe_topk_from_router_scratch(
     id<MTLBuffer> kgb = (gate_type == 21u) ? qw3_metal_iq3s_expanded_kgrid_buffer() : nil;
     if (gate_type == 21u && !kgb) return 0;
 
-    id<MTLComputePipelineState> gen_gu_mpp = (gate_type != 21u && gate_type != 23u) ? g_q4_moe_gu_mpp_by_type[@(gate_type)] : nil;
-    id<MTLComputePipelineState> gen_dn_mpp = (down_type != 12u && down_type != 23u) ? g_q4_moe_dn_mpp_by_type[@(down_type)] : nil;
+    // Both projections must consume the same block map. IQ3_S uses the
+    // generic gate/up kernel only for N16, the specialized one for N32.
+    const int use_n16 = n_tokens >= 8u && n_tokens <= 128u &&
+        g_q4_moe_map16_pipeline && g_q4_moe_gu_mpp16_by_type[@(gate_type)] &&
+        g_q4_moe_dn_mpp16_by_type[@(down_type)] &&
+        getenv("QW3_Q4_MOE_N16_DISABLE") == NULL;
+    id<MTLComputePipelineState> map_p = use_n16 ? g_q4_moe_map16_pipeline : g_moe_topk_expert_map_pipeline;
+    id<MTLComputePipelineState> gen_gu_mpp = use_n16 ? g_q4_moe_gu_mpp16_by_type[@(gate_type)] :
+        (gate_type == 21u ? nil : g_q4_moe_gu_mpp_by_type[@(gate_type)]);
+    id<MTLComputePipelineState> gen_dn_mpp = use_n16 ? g_q4_moe_dn_mpp16_by_type[@(down_type)] :
+        g_q4_moe_dn_mpp_by_type[@(down_type)];
     id<MTLComputePipelineState> gen_gu_pf = (gate_type != 21u && gate_type != 23u) ? g_q4_moe_gu_pf_by_type[@(gate_type)] : nil;
     id<MTLComputePipelineState> gen_dn_pf = (down_type != 12u && down_type != 23u && down_type != 14u) ? g_q4_moe_dn_pf_by_type[@(down_type)] : nil;
     id<MTLBuffer> g_grid16 = nil, g_signs = nil, g_iq3s = nil;
@@ -20555,13 +20598,13 @@ int qw3_metal_session_q4_batch_sparse_moe_topk_from_router_scratch(
     qw3_metal_end_compute_encoder(cb, enc);
 
     id<MTLComputePipelineState> gate_mpp_p =
-        (gate_type == 21u) ? g_moe_iq3_s_prefill_pair_mapped_mpp_pipeline :
+        (gate_type == 21u && !use_n16) ? g_moe_iq3_s_prefill_pair_mapped_mpp_pipeline :
         (gate_type == 23u) ? g_moe_iq4_xs_prefill_pair_mapped_mpp_pipeline : gen_gu_mpp;
     id<MTLComputePipelineState> down_mpp_p =
         (down_type == 12u) ? g_moe_down_q4_k_prefill_mapped_mid_f32_mpp_pipeline :
         (down_type == 23u) ? g_moe_down_iq4_xs_prefill_mapped_mid_f32_mpp_pipeline : gen_dn_mpp;
     const int use_mapped_mpp = (n_tokens >= 8u && gate_mpp_p && down_mpp_p &&
-                                g_moe_topk_expert_map_pipeline &&
+                                map_p &&
                                 g_moe_down_prefill_reduce_slots_pipeline &&
                                 getenv("QW3_Q4_MOE_MPP_DISABLE") == NULL &&
                                 qw3_metal_session_ensure_moe_map_buffers(
@@ -20574,7 +20617,7 @@ int qw3_metal_session_q4_batch_sparse_moe_topk_from_router_scratch(
             uint32_t n_tokens, n_active, n_expert, pair_capacity, n_ff, n_embd;
         } map_args = { n_tokens, n_active, QW3_METAL_N_EXPERT, n_tokens, n_ff, n_embd };
         enc = qw3_metal_compute_encoder(cb);
-        [enc setComputePipelineState:g_moe_topk_expert_map_pipeline];
+        [enc setComputePipelineState:map_p];
         [enc setBytes:&map_args length:sizeof(map_args) atIndex:0];
         [enc setBuffer:obj.routerIds offset:0 atIndex:1];
         [enc setBuffer:obj.moeExpertCounts offset:0 atIndex:2];
@@ -20595,7 +20638,7 @@ int qw3_metal_session_q4_batch_sparse_moe_topk_from_router_scratch(
         [enc setBuffer:up_w offset:(NSUInteger)up_in atIndex:2];
         [enc setBuffer:obj.prefillX1 offset:0 atIndex:3];
         [enc setBuffer:obj.prefillMoeGate offset:0 atIndex:4];
-        if (gate_type == 21u) {
+        if (gate_type == 21u && !use_n16) {
             [enc setBuffer:kgb offset:0 atIndex:5];
             [enc setBuffer:obj.moeExpertCounts offset:0 atIndex:6];
             [enc setBuffer:obj.moePairIds offset:0 atIndex:7];
@@ -20615,7 +20658,7 @@ int qw3_metal_session_q4_batch_sparse_moe_topk_from_router_scratch(
             [enc setBuffer:g_signs offset:0 atIndex:10];
             [enc setBuffer:g_iq3s offset:0 atIndex:11];
         }
-        [enc setThreadgroupMemoryLength:16384u atIndex:0];
+        [enc setThreadgroupMemoryLength:(use_n16 ? 9216u : 16384u) atIndex:0];
         [enc dispatchThreadgroupsWithIndirectBuffer:obj.moeBlockDispatchFF
                                indirectBufferOffset:0
                               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -20636,7 +20679,7 @@ int qw3_metal_session_q4_batch_sparse_moe_topk_from_router_scratch(
             [enc setBuffer:d_signs offset:0 atIndex:9];
             [enc setBuffer:d_iq3s offset:0 atIndex:10];
         }
-        [enc setThreadgroupMemoryLength:8192u atIndex:0];
+        [enc setThreadgroupMemoryLength:(use_n16 ? 5120u : 8192u) atIndex:0];
         [enc dispatchThreadgroupsWithIndirectBuffer:obj.moeBlockDispatchEmbd
                                indirectBufferOffset:0
                               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];

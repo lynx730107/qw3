@@ -57,6 +57,20 @@ is automatically `mmap`-ed CPU-only and never wired into GPU VRAM.
 ./start-qwen4-server.sh
 ```
 
+### Qwen4-35B-A3B GSQ-RCO-IQ3_XXS
+
+Put both GGUF shards in `../../models/` and run `make metal` after updating.
+Use `./start-qwen4-gsq-agent.sh` or `./start-qwen4-gsq-server.sh` for the
+128K context preset with Q8 KV. Set `MODEL` to override the first shard path.
+
+Metal 4 prefill selects 16-token expert tiles for batches of 8–128 tokens
+when both projections support them. Larger batches keep 32-token tiles.
+Set `QW3_Q4_MOE_N16_DISABLE=1` to force the previous tile selection.
+Starting at 128 tokens, eligible BF16 projections use MPP with half-precision
+weights and FP32 accumulation. Rounding can affect logits and generated text.
+Set `QW3_Q4_BF16_MPP_DISABLE=1` to restore the previous BF16 row reductions.
+Both switches leave single-token decode unchanged.
+
 ### Inkling 2 Mini (Zero Environment Variables)
 
 ```sh
@@ -181,6 +195,7 @@ make test-inkling-metal        # Inkling logits vs llama.cpp + rewind replay
 make test-inkling-window       # Inkling sliding-window ring wrap
 make test-server               # 9-part OpenAI API suite (SSE, tools, KV reuse)
 python3 tests/test_server_qwen4.py    # Qwen4 native tool-call streaming suite (tool turn + follow-up result)
+python3 tests/test_qwen4_gsq_prefill.py  # GSQ Metal logits vs previous paths (override with QW3_GSQ_MODEL)
 make test-server-vision        # 5-part Inkling vision suite (PNG, OCR, JPEG, KV reuse)
 make test-regression           # Core Qwen3 Metal regression suite
 ```
