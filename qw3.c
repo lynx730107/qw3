@@ -4462,6 +4462,15 @@ static void qw3_cpu_k_expert_rows(void *ptr, uint64_t begin, uint64_t end) {
     }
 }
 
+static void qw3_cpu_lowbit_expert_rows(void *ptr, uint64_t begin, uint64_t end) {
+    const qw3_cpu_quant_matvec_ud *p = (const qw3_cpu_quant_matvec_ud *)ptr;
+    const uint64_t row_bytes = p->blocks_per_row * p->block_size;
+    for (uint64_t row = begin; row < end; row++) {
+        p->y[row] = cpu_dot_lowbit_reference_row(p->type, p->base + row * row_bytes,
+                                                 p->x, p->n_in);
+    }
+}
+
 static bool cpu_matvec_expert_any(const qw3_model *m, const qw3_tensor *w,
                                   int expert, const float *x, float *y) {
     if (!m || !w || w->ndim != 3 || !x || !y) return false;
@@ -4487,6 +4496,24 @@ static bool cpu_matvec_expert_any(const qw3_model *m, const qw3_tensor *w,
             .y = y,
         };
         qw3_cpu_parallel_rows(n_out, qw3_cpu_k_expert_rows, &ud);
+        return true;
+    }
+    const uint64_t lb_bs = cpu_quant_lowbit_block_size(w->type);
+    const uint64_t lb_el = cpu_quant_lowbit_block_elems(w->type);
+    if (lb_bs != 0 && lb_el != 0 && (n_in % lb_el) == 0) {
+        const uint64_t bpr = n_in / lb_el;
+        const uint8_t *base = tensor_data(m, w) +
+                              (uint64_t)expert * n_out * bpr * lb_bs;
+        qw3_cpu_quant_matvec_ud ud = {
+            .base = base,
+            .type = w->type,
+            .blocks_per_row = bpr,
+            .block_size = lb_bs,
+            .n_in = n_in,
+            .x = x,
+            .y = y,
+        };
+        qw3_cpu_parallel_rows(n_out, qw3_cpu_lowbit_expert_rows, &ud);
         return true;
     }
     return false;
@@ -17513,6 +17540,18 @@ static bool cpu_q4_single_expert_matvec(const qw3_model *m, const qw3_tensor *w,
         qw3_cpu_k_expert_rows(&ud, 0, n_out);
         return true;
     }
+    const uint64_t lb_bs = cpu_quant_lowbit_block_size(w->type);
+    const uint64_t lb_el = cpu_quant_lowbit_block_elems(w->type);
+    if (lb_bs != 0 && lb_el != 0 && (n_in % lb_el) == 0) {
+        const uint64_t lb_bpr = n_in / lb_el;
+        qw3_cpu_quant_matvec_ud ud = {
+            .base = tensor_data(m, w) + (uint64_t)expert * n_out * lb_bpr * lb_bs,
+            .type = w->type, .blocks_per_row = lb_bpr, .block_size = lb_bs,
+            .n_in = n_in, .x = x, .y = y,
+        };
+        qw3_cpu_lowbit_expert_rows(&ud, 0, n_out);
+        return true;
+    }
     return false;
 }
 
@@ -18154,6 +18193,7 @@ qw3_metal_session_eval_qwen4_token(qw3_session *s, int token,
                 lw->ple_key->offset, lw->ple_value->offset,
                 lw->ple_norm_key->offset, lw->ple_norm_query->offset,
                 lw->ple_norm_conv->offset, lw->ple_conv1d->offset,
+                lw->ple_conv1d->type == QW3_TENSOR_BF16,
                 1u, n_embd, hc,
                 (uint32_t)m->qwen4.ple_conv_kernel,
                 ple_dil, eps);
@@ -18200,9 +18240,12 @@ qw3_metal_session_eval_qwen4_token(qw3_session *s, int token,
                     rope_theta, eps, 0);
             }
             if (ok) {
-                ok = qw3_metal_session_gqa_project_cache(
+                ok = qw3_metal_session_gqa_project_cache_typed(
                      s->metal, lw->attn_q_proj->offset,
                      lw->attn_k_proj->offset, lw->attn_v_proj->offset,
+                     (uint32_t)lw->attn_q_proj->type,
+                     (uint32_t)lw->attn_k_proj->type,
+                     (uint32_t)lw->attn_v_proj->type, n_embd,
                      lw->attn_q_norm->offset, lw->attn_k_norm->offset,
                      qg_n, q_n, kv_n,
                      (uint32_t)spec->n_head, (uint32_t)spec->n_head_kv,
@@ -18219,16 +18262,19 @@ qw3_metal_session_eval_qwen4_token(qw3_session *s, int token,
                          (uint32_t)spec->n_head_dim, kpool, idx_qh, idx_dim,
                          budget_blocks, (uint32_t)spec->rope_dim,
                          rope_theta, eps, 0, 0u, 0u, 0u, 0u) &&
-                     qw3_metal_session_matvec_q8_0_inner_to_x1(
-                         s->metal, lw->attn_o_proj->offset, q_n, n_embd, NULL);
+                     qw3_metal_session_matvec_quant_inner_to_x1(
+                         s->metal, lw->attn_o_proj->offset,
+                         (uint32_t)lw->attn_o_proj->type, q_n, n_embd, NULL);
             } else if (ok && s->kv.pos == 0) {
-                ok = qw3_metal_session_gqa_single_attn_out(
+                ok = qw3_metal_session_gqa_single_attn_out_typed(
                     s->metal, lw->attn_o_proj->offset,
+                    (uint32_t)lw->attn_o_proj->type,
                     (uint32_t)spec->n_head, (uint32_t)spec->n_head_kv,
                     (uint32_t)spec->n_head_dim, n_embd, NULL);
             } else if (ok) {
-                ok = qw3_metal_session_gqa_cached_attn_out(
+                ok = qw3_metal_session_gqa_cached_attn_out_typed(
                     s->metal, lw->attn_o_proj->offset,
+                    (uint32_t)lw->attn_o_proj->type,
                     (uint32_t)(s->kv.pos + 1), (uint32_t)full_slot,
                     (uint32_t)spec->n_head, (uint32_t)spec->n_head_kv,
                     (uint32_t)spec->n_head_dim, n_embd, NULL);
@@ -18236,29 +18282,31 @@ qw3_metal_session_eval_qwen4_token(qw3_session *s, int token,
             full_slot++;
         } else if (ok) {
             if (lw->linear_qkv_gate) {
-                ok = qw3_metal_session_matvec_q8_0_x1_to_scratch(
+                ok = qw3_metal_session_matvec_quant_x1_to_scratch(
                     s->metal, lw->linear_qkv_gate->offset,
+                    (uint32_t)lw->linear_qkv_gate->type,
                     n_embd, n_qkv + inner_n, 0u, NULL);
             } else {
-                ok = qw3_metal_session_matvec_q8_0_x1_to_scratch(
+                ok = qw3_metal_session_matvec_quant_x1_to_scratch(
                          s->metal, lw->linear_qkv_proj->offset,
+                         (uint32_t)lw->linear_qkv_proj->type,
                          n_embd, n_qkv, 0u, NULL) &&
-                     qw3_metal_session_matvec_q8_0_x1_to_scratch(
+                     qw3_metal_session_matvec_quant_x1_to_scratch(
                          s->metal, lw->linear_gate_proj->offset,
+                         (uint32_t)lw->linear_gate_proj->type,
                          n_embd, inner_n, n_qkv, NULL);
             }
             if (ok) {
                 if (lw->linear_ssm_beta_alpha) {
-                    if (lw->linear_ssm_beta_alpha->type == QW3_TENSOR_Q8_0) {
-                        ok = qw3_metal_session_matvec_q8_0_x1_to_scratch(
-                            s->metal, lw->linear_ssm_beta_alpha->offset,
-                            n_embd, 2u * v_heads, beta_offset, NULL);
-                    } else if (lw->linear_ssm_beta_alpha->type == QW3_TENSOR_F32) {
+                    if (lw->linear_ssm_beta_alpha->type == QW3_TENSOR_F32) {
                         ok = qw3_metal_session_matvec_f32_x1_to_scratch(
                             s->metal, lw->linear_ssm_beta_alpha->offset,
                             n_embd, 2u * v_heads, beta_offset, NULL);
                     } else {
-                        ok = 0;
+                        ok = qw3_metal_session_matvec_quant_x1_to_scratch(
+                            s->metal, lw->linear_ssm_beta_alpha->offset,
+                            (uint32_t)lw->linear_ssm_beta_alpha->type,
+                            n_embd, 2u * v_heads, beta_offset, NULL);
                     }
                 } else {
                     ok = qw3_metal_session_matvec_f32_pair_x1_to_scratch(
@@ -18278,8 +18326,9 @@ qw3_metal_session_eval_qwen4_token(qw3_session *s, int token,
                      lw->linear_ssm_a->offset, lw->linear_ssm_norm->offset,
                      n_qkv, alpha_offset, beta_offset, (uint32_t)linear_slot,
                      qk_heads, v_heads, lin_dim, eps) &&
-                 qw3_metal_session_matvec_q8_0_inner_to_x1(
+                 qw3_metal_session_matvec_quant_inner_to_x1(
                      s->metal, lw->linear_ssm_out->offset,
+                     (uint32_t)lw->linear_ssm_out->type,
                      inner_n, n_embd, NULL);
             linear_slot++;
         }
@@ -18409,15 +18458,13 @@ qw3_metal_session_eval_qwen4_token(qw3_session *s, int token,
         ok = qw3_metal_synchronize();
     } else if (ok) {
         float *logits_out = (logits_mode == QW3_METAL_LOGITS_READ) ? s->logits : NULL;
-        ok = attn_norm_ready
-            ? qw3_metal_session_q4_hc_mix_prenormed(
-                  s->metal,
+        const int out_hc_bf16 = (w->output_hc_down->type == QW3_TENSOR_BF16 ||
+                                 w->output_hc_up->type == QW3_TENSOR_BF16);
+        ok = qw3_metal_session_q4_hc_mix_ex(
+                  s->metal, attn_norm_ready ? 0ull : w->output_hc_norm->offset,
                   0ull, w->output_hc_down->offset, 0ull, w->output_hc_up->offset,
-                  0, 0, 1u, n_embd, hc, hc_lr, eps, 0)
-            : qw3_metal_session_q4_hc_mix(
-                  s->metal, w->output_hc_norm->offset,
-                  0ull, w->output_hc_down->offset, 0ull, w->output_hc_up->offset,
-                  0, 0, 1u, n_embd, hc, hc_lr, eps, 0);
+                  0, 0, out_hc_bf16, attn_norm_ready,
+                  1u, n_embd, hc, hc_lr, eps, 0);
         if (ok && w->output->type == QW3_TENSOR_Q8_0) {
             ok = qw3_metal_session_matvec_q8_0_x1_to_logits(
                 s->metal, w->output->offset, n_embd, (uint32_t)spec->n_vocab, logits_out);
@@ -18598,6 +18645,7 @@ qw3_metal_session_eval_qwen4_prefill_batch(qw3_session *s, const int *tokens,
                 lw->ple_key->offset, lw->ple_value->offset,
                 lw->ple_norm_key->offset, lw->ple_norm_query->offset,
                 lw->ple_norm_conv->offset, lw->ple_conv1d->offset,
+                lw->ple_conv1d->type == QW3_TENSOR_BF16,
                 ntok, n_embd, hc,
                 (uint32_t)m->qwen4.ple_conv_kernel,
                 ple_dil, eps);
@@ -18644,14 +18692,17 @@ qw3_metal_session_eval_qwen4_prefill_batch(qw3_session *s, const int *tokens,
                     rope_theta, eps, 1);
             }
             ok = ok &&
-                 qw3_metal_session_batch_matmul_q8_0_x1_to_scratch(
-                     s->metal, lw->attn_q_proj->offset, ntok, n_embd,
+                 qw3_metal_session_batch_matmul_quant_x1_to_scratch_strided(
+                     s->metal, lw->attn_q_proj->offset,
+                     (uint32_t)lw->attn_q_proj->type, ntok, n_embd,
                      qg_n, gqa_qg_offset, stage_stride) &&
-                 qw3_metal_session_batch_matmul_q8_0_x1_to_scratch(
-                     s->metal, lw->attn_k_proj->offset, ntok, n_embd,
+                 qw3_metal_session_batch_matmul_quant_x1_to_scratch_strided(
+                     s->metal, lw->attn_k_proj->offset,
+                     (uint32_t)lw->attn_k_proj->type, ntok, n_embd,
                      kv_n, gqa_k_offset, stage_stride) &&
-                 qw3_metal_session_batch_matmul_q8_0_x1_to_scratch(
-                     s->metal, lw->attn_v_proj->offset, ntok, n_embd,
+                 qw3_metal_session_batch_matmul_quant_x1_to_scratch_strided(
+                     s->metal, lw->attn_v_proj->offset,
+                     (uint32_t)lw->attn_v_proj->type, ntok, n_embd,
                      kv_n, gqa_v_offset, stage_stride) &&
                  qw3_metal_session_batch_gqa_norm_rope_from_scratch(
                      s->metal, lw->attn_q_norm->offset, lw->attn_k_norm->offset,
@@ -18682,36 +18733,33 @@ qw3_metal_session_eval_qwen4_prefill_batch(qw3_session *s, const int *tokens,
                     gqa_gate_offset, gqa_inner_offset, stage_stride);
             }
             ok = ok &&
-                 qw3_metal_session_batch_matmul_q8_0_scratch_to_x1(
-                     s->metal, lw->attn_o_proj->offset, ntok, q_n,
+                 qw3_metal_session_batch_matmul_quant_scratch_to_x1_strided(
+                     s->metal, lw->attn_o_proj->offset,
+                     (uint32_t)lw->attn_o_proj->type, ntok, q_n,
                      n_embd, gqa_inner_offset, stage_stride);
             full_slot++;
         } else if (ok) {
             if (lw->linear_qkv_gate) {
-                ok = qw3_metal_session_batch_matmul_q8_0_x1_to_scratch(
-                    s->metal, lw->linear_qkv_gate->offset, ntok, n_embd,
+                ok = qw3_metal_session_batch_matmul_quant_x1_to_scratch_strided(
+                    s->metal, lw->linear_qkv_gate->offset,
+                    (uint32_t)lw->linear_qkv_gate->type, ntok, n_embd,
                     n_qkv + n_z, 0u, stage_stride);
             } else {
-                ok = qw3_metal_session_batch_matmul_q8_0_x1_to_scratch(
-                         s->metal, lw->linear_qkv_proj->offset, ntok, n_embd,
+                ok = qw3_metal_session_batch_matmul_quant_x1_to_scratch_strided(
+                         s->metal, lw->linear_qkv_proj->offset,
+                         (uint32_t)lw->linear_qkv_proj->type, ntok, n_embd,
                          n_qkv, 0u, stage_stride) &&
-                     qw3_metal_session_batch_matmul_q8_0_x1_to_scratch(
-                         s->metal, lw->linear_gate_proj->offset, ntok, n_embd,
+                     qw3_metal_session_batch_matmul_quant_x1_to_scratch_strided(
+                         s->metal, lw->linear_gate_proj->offset,
+                         (uint32_t)lw->linear_gate_proj->type, ntok, n_embd,
                          n_z, lin_gate_offset, stage_stride);
             }
             if (ok) {
                 if (lw->linear_ssm_beta_alpha) {
-                    if (lw->linear_ssm_beta_alpha->type == QW3_TENSOR_Q8_0) {
-                        ok = qw3_metal_session_batch_matmul_q8_0_x1_to_scratch(
-                            s->metal, lw->linear_ssm_beta_alpha->offset, ntok, n_embd,
-                            2u * v_heads, lin_beta_offset, stage_stride);
-                    } else if (lw->linear_ssm_beta_alpha->type == QW3_TENSOR_F32) {
-                        ok = qw3_metal_session_batch_matmul_f32_x1_to_scratch(
-                            s->metal, lw->linear_ssm_beta_alpha->offset, ntok, n_embd,
-                            2u * v_heads, lin_beta_offset, stage_stride);
-                    } else {
-                        ok = 0;
-                    }
+                    ok = qw3_metal_session_batch_matmul_quant_x1_to_scratch_strided(
+                        s->metal, lw->linear_ssm_beta_alpha->offset,
+                        (uint32_t)lw->linear_ssm_beta_alpha->type, ntok, n_embd,
+                        2u * v_heads, lin_beta_offset, stage_stride);
                 } else {
                     ok = qw3_metal_session_batch_matmul_f32_pair_x1_to_scratch(
                         s->metal, lw->linear_ssm_alpha->offset,
@@ -18734,8 +18782,9 @@ qw3_metal_session_eval_qwen4_prefill_batch(qw3_session *s, const int *tokens,
                      lin_gate_offset, lin_alpha_offset, lin_beta_offset,
                      lin_inner_offset, stage_stride, qk_heads, v_heads,
                      lin_dim, eps) &&
-                 qw3_metal_session_batch_matmul_q8_0_scratch_to_x1(
-                     s->metal, lw->linear_ssm_out->offset, ntok, n_z,
+                 qw3_metal_session_batch_matmul_quant_scratch_to_x1_strided(
+                     s->metal, lw->linear_ssm_out->offset,
+                     (uint32_t)lw->linear_ssm_out->type, ntok, n_z,
                      n_embd, lin_inner_offset, stage_stride);
             linear_slot++;
         }
@@ -18861,15 +18910,13 @@ qw3_metal_session_eval_qwen4_prefill_batch(qw3_session *s, const int *tokens,
     }
 
     if (ok && logits_mode != QW3_METAL_LOGITS_DEFER) {
-        ok = (pf_attn_norm_ready
-                 ? qw3_metal_session_q4_hc_mix_prenormed(
-                       s->metal,
-                       0ull, w->output_hc_down->offset, 0ull, w->output_hc_up->offset,
-                       0, 0, ntok, n_embd, hc, hc_lr, eps, 1)
-                 : qw3_metal_session_q4_hc_mix(
-                       s->metal, w->output_hc_norm->offset,
-                       0ull, w->output_hc_down->offset, 0ull, w->output_hc_up->offset,
-                       0, 0, ntok, n_embd, hc, hc_lr, eps, 1)) &&
+        const int out_hc_bf16 = (w->output_hc_down->type == QW3_TENSOR_BF16 ||
+                                 w->output_hc_up->type == QW3_TENSOR_BF16);
+        ok = qw3_metal_session_q4_hc_mix_ex(
+                  s->metal, pf_attn_norm_ready ? 0ull : w->output_hc_norm->offset,
+                  0ull, w->output_hc_down->offset, 0ull, w->output_hc_up->offset,
+                  0, 0, out_hc_bf16, pf_attn_norm_ready,
+                  ntok, n_embd, hc, hc_lr, eps, 1) &&
              qw3_metal_session_copy_batch_x1_to_x1(s->metal, ntok - 1u, n_embd);
         if (ok && w->output->type == QW3_TENSOR_Q8_0) {
             ok = qw3_metal_session_matvec_q8_0_x1_to_logits(

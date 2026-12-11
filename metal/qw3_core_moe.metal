@@ -4444,3 +4444,567 @@ kernel void qw3_moe_down_q4_k_prefill_mapped_mid_f32_mpp(constant qw3_moe_prefil
     }
 }
 #endif
+
+/* =========================================================================
+ * Qwen4-Exp Multi-Quant MoE kernels (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S,
+ * IQ3_XXS, IQ3_S) — supports GSQ-RCO mixed-precision GGUFs on Metal 4.
+ * ========================================================================= */
+
+static inline float qw3_iq2xxs_dot8_f32(device const uchar *blk, uint ib32, uint q8,
+        float4 x0, float4 x1, device const ushort *grid16, device const uchar *signs) {
+    const float d = float(*(device const half *)blk);
+    device const uchar *q = blk + 2u + 8u * ib32;
+    const uint packed = uint(*(device const ushort *)(q + 4u)) |
+                        (uint(*(device const ushort *)(q + 6u)) << 16u);
+    const float db = d * (0.5f + float(packed >> 28u)) * 0.25f;
+    const ushort g = grid16[uint(q[q8])];
+    const uint sg = uint(signs[(packed >> (7u * q8)) & 127u]);
+    const float4 v0 = float4(
+        qw3_iq2_grid_value(g, 0u) * ((sg & 1u) ? -1.0f : 1.0f),
+        qw3_iq2_grid_value(g, 1u) * ((sg & 2u) ? -1.0f : 1.0f),
+        qw3_iq2_grid_value(g, 2u) * ((sg & 4u) ? -1.0f : 1.0f),
+        qw3_iq2_grid_value(g, 3u) * ((sg & 8u) ? -1.0f : 1.0f));
+    const float4 v1 = float4(
+        qw3_iq2_grid_value(g, 4u) * ((sg & 16u) ? -1.0f : 1.0f),
+        qw3_iq2_grid_value(g, 5u) * ((sg & 32u) ? -1.0f : 1.0f),
+        qw3_iq2_grid_value(g, 6u) * ((sg & 64u) ? -1.0f : 1.0f),
+        qw3_iq2_grid_value(g, 7u) * ((sg & 128u) ? -1.0f : 1.0f));
+    return db * (dot(v0, x0) + dot(v1, x1));
+}
+
+template<uint TYPE>
+static inline float qw3_iq1_dot8_f32(device const uchar *blk, uint ib32, uint q8,
+        float4 x0, float4 x1, device const ushort *iq1_grid) {
+    const uint block_bytes = (TYPE == 19u) ? 50u : 56u;
+    const uint lane32 = ib32 * 4u + q8;
+    qw3_iq1_group vals = qw3_unpack_iq1_group(blk, block_bytes, lane32, iq1_grid);
+    const float4 v0 = float4(qw3_iq1_weight(vals, 0u), qw3_iq1_weight(vals, 1u),
+                             qw3_iq1_weight(vals, 2u), qw3_iq1_weight(vals, 3u));
+    const float4 v1 = float4(qw3_iq1_weight(vals, 4u), qw3_iq1_weight(vals, 5u),
+                             qw3_iq1_weight(vals, 6u), qw3_iq1_weight(vals, 7u));
+    return dot(v0, x0) + dot(v1, x1);
+}
+
+template<uint TYPE>
+static inline uint64_t qw3_q4_iq_block_bytes() {
+    if (TYPE == 16u) return 66ull;
+    if (TYPE == 17u) return 74ull;
+    if (TYPE == 18u) return 98ull;
+    if (TYPE == 19u) return 50ull;
+    if (TYPE == 21u) return 110ull;
+    if (TYPE == 22u) return 82ull;
+    return 56ull; /* TYPE == 29u (IQ1_M) */
+}
+
+template<uint TYPE>
+static inline float qw3_q4_iq_dot8_f32(device const uchar *blk, uint ib32, uint q8,
+        float4 x0, float4 x1, device const ushort *grid16,
+        device const uchar *signs, device const uchar *iq3s_kgrid) {
+    if (TYPE == 16u) return qw3_iq2xxs_dot8_f32(blk, ib32, q8, x0, x1, grid16, signs);
+    if (TYPE == 17u) return qw3_iq2xs_dot8_f32(blk, ib32, q8, x0, x1, grid16, signs);
+    if (TYPE == 18u) return qw3_iq3xxs_dot8_f32(blk, ib32, q8, x0, x1, grid16, signs);
+    if (TYPE == 21u) return qw3_iq3s_dot8_f32(blk, ib32, q8, x0, x1, iq3s_kgrid);
+    if (TYPE == 22u) return qw3_iq2s_dot8_f32(blk, ib32, q8, x0, x1, grid16);
+    return qw3_iq1_dot8_f32<TYPE>(blk, ib32, q8, x0, x1, grid16);
+}
+
+template<uint TYPE>
+static inline void qw3_q4_dequant_32_sa4(
+        device const uchar *wrow, uint k0,
+        device const ushort *grid16, device const uchar *signs,
+        device const uchar *iq3s_kgrid, threadgroup half4 *sa4) {
+    if (TYPE == 16u) {
+        device const uchar *blk = wrow + uint64_t(k0 >> 8u) * 66ull;
+        const float d = float(*(device const half *)blk);
+        const uint ib32 = (k0 & 255u) >> 5u;
+        device const uchar *q = blk + 2u + 8u * ib32;
+        const uint packed = uint(*(device const ushort *)(q + 4u)) |
+                            (uint(*(device const ushort *)(q + 6u)) << 16u);
+        const float db = d * (0.5f + float(packed >> 28u)) * 0.25f;
+        for (uint q8 = 0u; q8 < 4u; q8++) {
+            const ushort g = grid16[uint(q[q8])];
+            const uint sg = uint(signs[(packed >> (7u * q8)) & 127u]);
+            sa4[2u * q8] = half4(float4(
+                qw3_iq2_grid_value(g, 0u) * ((sg & 1u) ? -db : db),
+                qw3_iq2_grid_value(g, 1u) * ((sg & 2u) ? -db : db),
+                qw3_iq2_grid_value(g, 2u) * ((sg & 4u) ? -db : db),
+                qw3_iq2_grid_value(g, 3u) * ((sg & 8u) ? -db : db)));
+            sa4[2u * q8 + 1u] = half4(float4(
+                qw3_iq2_grid_value(g, 4u) * ((sg & 16u) ? -db : db),
+                qw3_iq2_grid_value(g, 5u) * ((sg & 32u) ? -db : db),
+                qw3_iq2_grid_value(g, 6u) * ((sg & 64u) ? -db : db),
+                qw3_iq2_grid_value(g, 7u) * ((sg & 128u) ? -db : db)));
+        }
+        return;
+    }
+    if (TYPE == 19u || TYPE == 29u) {
+        const uint block_bytes = (TYPE == 19u) ? 50u : 56u;
+        device const uchar *blk = wrow + uint64_t(k0 >> 8u) * uint64_t(block_bytes);
+        const uint ib32 = (k0 & 255u) >> 5u;
+        for (uint q8 = 0u; q8 < 4u; q8++) {
+            qw3_iq1_group vals = qw3_unpack_iq1_group(blk, block_bytes, ib32 * 4u + q8, grid16);
+            sa4[2u * q8] = half4(float4(
+                qw3_iq1_weight(vals, 0u), qw3_iq1_weight(vals, 1u),
+                qw3_iq1_weight(vals, 2u), qw3_iq1_weight(vals, 3u)));
+            sa4[2u * q8 + 1u] = half4(float4(
+                qw3_iq1_weight(vals, 4u), qw3_iq1_weight(vals, 5u),
+                qw3_iq1_weight(vals, 6u), qw3_iq1_weight(vals, 7u)));
+        }
+        return;
+    }
+    qw3_inkling_dequant_32_sa4<TYPE>(wrow, k0, grid16, signs, iq3s_kgrid, sa4);
+}
+
+/* Decode gate+up+SwiGLU: grid = (n_active * ((n_ff + 3) / 4), 1, 1), threads = (128, 1, 1) */
+template<uint TYPE>
+kernel void qw3_q4_moe_gate_up_swiglu_id(
+    constant qw3_moe_batch_args &args [[buffer(0)]],
+    device const uchar *gate_weights [[buffer(1)]],
+    device const uchar *up_weights [[buffer(2)]],
+    device const float *x [[buffer(3)]],
+    device float *scratch [[buffer(4)]],
+    constant int *ids [[buffer(5)]],
+    device const ushort *grid16 [[buffer(6)]],
+    device const uchar *signs [[buffer(7)]],
+    device const uchar *iq3s_kgrid [[buffer(8)]],
+    uint group [[threadgroup_position_in_grid]],
+    ushort simd_idx [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    const uint groups_per_slot = (args.n_ff + 3u) / 4u;
+    const uint slot = group / groups_per_slot;
+    const uint row_group = group - slot * groups_per_slot;
+    if (slot >= args.n_active) return;
+    const uint row = row_group * 4u + uint(simd_idx);
+    if (row >= args.n_ff) return;
+    const uint expert = uint(ids[slot]);
+    const uint64_t row_off = uint64_t(expert) * uint64_t(args.iq3_expert_bytes)
+                           + uint64_t(row) * uint64_t(args.iq3_row_bytes);
+    device const uchar *wg = gate_weights + row_off;
+    device const uchar *wu = up_weights + row_off;
+    const uint nb = args.n_in >> 8u;
+    const uint ib32 = uint(lane) >> 2u;
+    const uint q8 = uint(lane) & 3u;
+    const uint x_lane_off = ib32 * 32u + q8 * 8u;
+    const uint64_t bsize = qw3_q4_iq_block_bytes<TYPE>();
+    float g = 0.0f, u = 0.0f;
+    for (uint ib = 0u; ib < nb; ib++) {
+        const uint xb = ib * 256u + x_lane_off;
+        const float4 x0 = *(device const float4 *)(x + xb);
+        const float4 x1 = *(device const float4 *)(x + xb + 4u);
+        const uint64_t boff = uint64_t(ib) * bsize;
+        g += qw3_q4_iq_dot8_f32<TYPE>(wg + boff, ib32, q8, x0, x1, grid16, signs, iq3s_kgrid);
+        u += qw3_q4_iq_dot8_f32<TYPE>(wu + boff, ib32, q8, x0, x1, grid16, signs, iq3s_kgrid);
+    }
+    g = simd_sum(g);
+    u = simd_sum(u);
+    if (lane == 0u) {
+        scratch[args.hidden_base + slot * args.n_ff + row] = (g / (1.0f + exp(-g))) * u;
+    }
+}
+
+/* Decode down+reduce (direct OVERWRITE of x0): grid = ((n_embd + 3) / 4, 1, 1), threads = (256, 1, 1), shmem = 32*4 B */
+template<uint TYPE>
+kernel void qw3_q4_moe_down_reduce_id(
+    constant qw3_moe_batch_args &args [[buffer(0)]],
+    device const uchar *weights [[buffer(1)]],
+    device const float *scratch [[buffer(2)]],
+    device float *x0 [[buffer(3)]],
+    constant int *ids [[buffer(4)]],
+    constant float *router_weights [[buffer(5)]],
+    device const ushort *grid16 [[buffer(6)]],
+    device const uchar *signs [[buffer(7)]],
+    device const uchar *iq3s_kgrid [[buffer(8)]],
+    threadgroup float *sh [[threadgroup(0)]],
+    uint group [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort simd_idx [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    const uint slot = uint(simd_idx);
+    const uint base_row = group * 4u;
+    const bool active = slot < args.n_active;
+    const uint expert = active ? uint(ids[slot]) : 0u;
+    const uint64_t exp_off = uint64_t(expert) * uint64_t(args.down_expert_bytes);
+    device const float *x = scratch + args.hidden_base + slot * args.n_ff;
+    const uint nb = args.n_ff >> 8u;
+    const uint ib32 = uint(lane) >> 2u;
+    const uint q8 = uint(lane) & 3u;
+    const uint x_lane_off = ib32 * 32u + q8 * 8u;
+    const uint64_t bsize = qw3_q4_iq_block_bytes<TYPE>();
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    if (active) {
+        for (uint ib = 0u; ib < nb; ib++) {
+            const uint xb = ib * 256u + x_lane_off;
+            const float4 x_0 = *(device const float4 *)(x + xb);
+            const float4 x_1 = *(device const float4 *)(x + xb + 4u);
+            const uint64_t boff = uint64_t(ib) * bsize;
+            if (base_row < args.n_embd)
+                s0 += qw3_q4_iq_dot8_f32<TYPE>(weights + exp_off + uint64_t(base_row) * args.down_row_bytes + boff, ib32, q8, x_0, x_1, grid16, signs, iq3s_kgrid);
+            if (base_row + 1u < args.n_embd)
+                s1 += qw3_q4_iq_dot8_f32<TYPE>(weights + exp_off + uint64_t(base_row + 1u) * args.down_row_bytes + boff, ib32, q8, x_0, x_1, grid16, signs, iq3s_kgrid);
+            if (base_row + 2u < args.n_embd)
+                s2 += qw3_q4_iq_dot8_f32<TYPE>(weights + exp_off + uint64_t(base_row + 2u) * args.down_row_bytes + boff, ib32, q8, x_0, x_1, grid16, signs, iq3s_kgrid);
+            if (base_row + 3u < args.n_embd)
+                s3 += qw3_q4_iq_dot8_f32<TYPE>(weights + exp_off + uint64_t(base_row + 3u) * args.down_row_bytes + boff, ib32, q8, x_0, x_1, grid16, signs, iq3s_kgrid);
+        }
+    }
+    s0 = simd_sum(s0); s1 = simd_sum(s1); s2 = simd_sum(s2); s3 = simd_sum(s3);
+    const float sc = active ? router_weights[slot] : 0.0f;
+    if (lane == 0u) {
+        sh[slot]       = s0 * sc;
+        sh[8u + slot]  = s1 * sc;
+        sh[16u + slot] = s2 * sc;
+        sh[24u + slot] = s3 * sc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 4u) {
+        const uint r = base_row + uint(tid);
+        if (r < args.n_embd) {
+            float tot = 0.0f;
+            for (uint s = 0u; s < args.n_active; s++) tot += sh[uint(tid) * 8u + s];
+            x0[r] = tot;
+        }
+    }
+}
+
+/* Small-N prefill gate+up+SwiGLU: grid = (n_tokens * n_active * ((n_ff + 3) / 4), 1, 1), threads = (128, 1, 1) */
+template<uint TYPE>
+kernel void qw3_q4_moe_gate_up_swiglu_prefill_id(
+    constant qw3_moe_prefill_batch_args &args [[buffer(0)]],
+    device const uchar *gate_weights [[buffer(1)]],
+    device const uchar *up_weights [[buffer(2)]],
+    device const float *x1 [[buffer(3)]],
+    device float *scratch [[buffer(4)]],
+    constant int *ids [[buffer(5)]],
+    device const ushort *grid16 [[buffer(6)]],
+    device const uchar *signs [[buffer(7)]],
+    device const uchar *iq3s_kgrid [[buffer(8)]],
+    uint group [[threadgroup_position_in_grid]],
+    ushort simd_idx [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    const uint groups_per_pair = (args.n_ff + 3u) / 4u;
+    const uint pair = group / groups_per_pair;
+    const uint row_group = group - pair * groups_per_pair;
+    const uint token = pair / args.n_active;
+    const uint slot = pair - token * args.n_active;
+    if (token >= args.n_tokens || slot >= args.n_active) return;
+    const uint row = row_group * 4u + uint(simd_idx);
+    if (row >= args.n_ff) return;
+    const uint expert = uint(ids[pair]);
+    const uint64_t row_off = uint64_t(expert) * uint64_t(args.iq3_expert_bytes)
+                           + uint64_t(row) * uint64_t(args.iq3_row_bytes);
+    device const uchar *wg = gate_weights + row_off;
+    device const uchar *wu = up_weights + row_off;
+    device const float *x = x1 + uint64_t(token) * uint64_t(args.n_in);
+    const uint nb = args.n_in >> 8u;
+    const uint ib32 = uint(lane) >> 2u;
+    const uint q8 = uint(lane) & 3u;
+    const uint x_lane_off = ib32 * 32u + q8 * 8u;
+    const uint64_t bsize = qw3_q4_iq_block_bytes<TYPE>();
+    float g = 0.0f, u = 0.0f;
+    for (uint ib = 0u; ib < nb; ib++) {
+        const uint xb = ib * 256u + x_lane_off;
+        const float4 x0 = *(device const float4 *)(x + xb);
+        const float4 x1v = *(device const float4 *)(x + xb + 4u);
+        const uint64_t boff = uint64_t(ib) * bsize;
+        g += qw3_q4_iq_dot8_f32<TYPE>(wg + boff, ib32, q8, x0, x1v, grid16, signs, iq3s_kgrid);
+        u += qw3_q4_iq_dot8_f32<TYPE>(wu + boff, ib32, q8, x0, x1v, grid16, signs, iq3s_kgrid);
+    }
+    g = simd_sum(g);
+    u = simd_sum(u);
+    if (lane == 0u) {
+        const uint64_t base = uint64_t(token) * uint64_t(args.stride)
+                            + uint64_t(args.hidden_offset)
+                            + uint64_t(slot) * uint64_t(args.n_ff);
+        scratch[base + row] = (g / (1.0f + exp(-g))) * u;
+    }
+}
+
+/* Small-N prefill down+reduce (adds into zeroed prefillX0): grid = (n_tokens * ((n_embd + 3) / 4), 1, 1), threads = (256, 1, 1), shmem = 32*4 B */
+template<uint TYPE>
+kernel void qw3_q4_moe_down_prefill_reduce_id(
+    constant qw3_moe_prefill_batch_args &args [[buffer(0)]],
+    device const uchar *weights [[buffer(1)]],
+    device const float *scratch [[buffer(2)]],
+    device float *x0 [[buffer(3)]],
+    constant int *ids [[buffer(4)]],
+    constant float *router_weights [[buffer(5)]],
+    device const ushort *grid16 [[buffer(6)]],
+    device const uchar *signs [[buffer(7)]],
+    device const uchar *iq3s_kgrid [[buffer(8)]],
+    threadgroup float *sh [[threadgroup(0)]],
+    uint group [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort simd_idx [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    const uint groups_per_tok = (args.n_embd + 3u) / 4u;
+    const uint token = group / groups_per_tok;
+    const uint row_group = group - token * groups_per_tok;
+    if (token >= args.n_tokens) return;
+    const uint slot = uint(simd_idx);
+    const uint base_row = row_group * 4u;
+    const bool active = slot < args.n_active;
+    const uint pair = token * args.n_active + slot;
+    const uint expert = active ? uint(ids[pair]) : 0u;
+    const uint64_t exp_off = uint64_t(expert) * uint64_t(args.down_expert_bytes);
+    device const float *x = scratch + uint64_t(token) * uint64_t(args.stride)
+                          + uint64_t(args.hidden_offset) + uint64_t(slot) * uint64_t(args.n_ff);
+    const uint nb = args.n_ff >> 8u;
+    const uint ib32 = uint(lane) >> 2u;
+    const uint q8 = uint(lane) & 3u;
+    const uint x_lane_off = ib32 * 32u + q8 * 8u;
+    const uint64_t bsize = qw3_q4_iq_block_bytes<TYPE>();
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    if (active) {
+        for (uint ib = 0u; ib < nb; ib++) {
+            const uint xb = ib * 256u + x_lane_off;
+            const float4 x_0 = *(device const float4 *)(x + xb);
+            const float4 x_1 = *(device const float4 *)(x + xb + 4u);
+            const uint64_t boff = uint64_t(ib) * bsize;
+            if (base_row < args.n_embd)
+                s0 += qw3_q4_iq_dot8_f32<TYPE>(weights + exp_off + uint64_t(base_row) * args.down_row_bytes + boff, ib32, q8, x_0, x_1, grid16, signs, iq3s_kgrid);
+            if (base_row + 1u < args.n_embd)
+                s1 += qw3_q4_iq_dot8_f32<TYPE>(weights + exp_off + uint64_t(base_row + 1u) * args.down_row_bytes + boff, ib32, q8, x_0, x_1, grid16, signs, iq3s_kgrid);
+            if (base_row + 2u < args.n_embd)
+                s2 += qw3_q4_iq_dot8_f32<TYPE>(weights + exp_off + uint64_t(base_row + 2u) * args.down_row_bytes + boff, ib32, q8, x_0, x_1, grid16, signs, iq3s_kgrid);
+            if (base_row + 3u < args.n_embd)
+                s3 += qw3_q4_iq_dot8_f32<TYPE>(weights + exp_off + uint64_t(base_row + 3u) * args.down_row_bytes + boff, ib32, q8, x_0, x_1, grid16, signs, iq3s_kgrid);
+        }
+    }
+    s0 = simd_sum(s0); s1 = simd_sum(s1); s2 = simd_sum(s2); s3 = simd_sum(s3);
+    const float sc = active ? router_weights[pair] : 0.0f;
+    if (lane == 0u) {
+        sh[slot]       = s0 * sc;
+        sh[8u + slot]  = s1 * sc;
+        sh[16u + slot] = s2 * sc;
+        sh[24u + slot] = s3 * sc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 4u) {
+        const uint r = base_row + uint(tid);
+        if (r < args.n_embd) {
+            float tot = 0.0f;
+            for (uint s = 0u; s < args.n_active; s++) tot += sh[uint(tid) * 8u + s];
+            x0[uint64_t(token) * uint64_t(args.n_embd) + r] += tot;
+        }
+    }
+}
+
+#ifdef QW3_METAL_HAS_TENSOR
+/* Metal 4 MPP mapped prefill gate+up+SwiGLU: parallel gate+up dequant (1 barrier/K-step), shmem = 16384 B */
+template<uint TYPE>
+kernel void qw3_q4_moe_gate_up_swiglu_mapped_mpp_id(
+    constant qw3_moe_prefill_batch_args &args [[buffer(0)]],
+    device const uchar *gate_weights [[buffer(1)]],
+    device const uchar *up_weights [[buffer(2)]],
+    device const float *x1 [[buffer(3)]],
+    device float *scratch [[buffer(4)]],
+    device const uint *counts [[buffer(5)]],
+    device const int *pair_ids [[buffer(6)]],
+    device const uint *block_ids [[buffer(7)]],
+    device const float *router_weights [[buffer(8)]],
+    device const ushort *grid16 [[buffer(9)]],
+    device const uchar *signs [[buffer(10)]],
+    device const uchar *iq3s_kgrid [[buffer(11)]],
+    threadgroup char *shmem [[threadgroup(0)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half *sa_g = (threadgroup half *)shmem;
+    threadgroup half *sa_u = (threadgroup half *)(shmem + 4096);
+    threadgroup half *sb   = (threadgroup half *)(shmem + 8192);
+    threadgroup float *sc  = (threadgroup float *)shmem;
+    constexpr int NR0 = 64;
+    constexpr int NR1 = 32;
+    constexpr int NK  = 32;
+    constexpr int NL1 = NK / 8;
+    uint r0u = group.y * NR0;
+    uint expert = group.z;
+    uint r1u = group.x * NR1;
+    if (args.compact_blocks != 0u) {
+        uint block = block_ids[group.x];
+        expert = block & 255u;
+        r1u = block >> 8u;
+    }
+    uint count = counts[expert];
+    if (r0u >= args.n_ff || r1u >= count) return;
+    int nr0 = int(min(uint(NR0), args.n_ff - r0u));
+    int nr1 = int(min(uint(NR1), count - r1u));
+    const bool is_up = tid >= 64u;
+    const int lr0 = min(int(tid & 63u), nr0 - 1);
+    const int lr1 = min(int(tid) / NL1, nr1 - 1);
+    const uint row = r0u + uint(lr0);
+    const uint map_base = expert * args.n_tokens + r1u;
+    auto tAg = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa_g, dextents<int32_t, 2>(NK, NR0));
+    auto tAu = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa_u, dextents<int32_t, 2>(NK, NR0));
+    auto tB  = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sb,   dextents<int32_t, 2>(NR1, NK));
+    matmul2d<matmul2d_descriptor(NR1, NR0, NK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroups<4>> mm;
+    auto cGate = mm.get_destination_cooperative_tensor<decltype(tAg), decltype(tB), float>();
+    auto cUp   = mm.get_destination_cooperative_tensor<decltype(tAu), decltype(tB), float>();
+    const uint64_t row_off = uint64_t(expert) * uint64_t(args.iq3_expert_bytes)
+                           + uint64_t(row) * uint64_t(args.iq3_row_bytes);
+    device const uchar *wrow = (is_up ? up_weights : gate_weights) + row_off;
+    threadgroup half4 *sa4 = (threadgroup half4 *)((is_up ? sa_u : sa_g) + int(tid & 63u) * NK);
+    const int pid_b = pair_ids[map_base + uint(lr1)];
+    const uint token_b = uint(pid_b) / args.n_active;
+    device const float *x_base = x1 + uint64_t(token_b) * uint64_t(args.n_embd) + uint64_t((uint(tid) & 3u) * 8u);
+    threadgroup half4 *sb4 = (threadgroup half4 *)(sb + NK * (int(tid) >> 2) + 8 * (int(tid) & 3));
+    for (uint loop_k = 0u; loop_k < args.n_in; loop_k += NK) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        qw3_q4_dequant_32_sa4<TYPE>(wrow, loop_k, grid16, signs, iq3s_kgrid, sa4);
+        device const float4 *x4 = (device const float4 *)(x_base + uint64_t(loop_k));
+        sb4[0] = half4(x4[0]);
+        sb4[1] = half4(x4[1]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto sB  = tB.slice(0, 0);
+        auto sAg = tAg.slice(0, 0);
+        auto sAu = tAu.slice(0, 0);
+        mm.run(sB, sAg, cGate);
+        mm.run(sB, sAu, cUp);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto tGate = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc, dextents<int32_t, 2>(NR0, NR1));
+    auto tUp   = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc + NR0 * NR1, dextents<int32_t, 2>(NR0, NR1));
+    cGate.store(tGate);
+    cUp.store(tUp);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (short j = short(sgitg); j < nr1; j += 4) {
+        int pid = pair_ids[map_base + uint(j)];
+        device float *dst = scratch + uint64_t(uint(pid)) * uint64_t(args.n_ff) + uint64_t(r0u);
+        threadgroup float *src_gate = sc + int(j) * NR0;
+        threadgroup float *src_up = sc + NR0 * NR1 + int(j) * NR0;
+        float scale = args.mid_preweighted != 0u ? router_weights[uint(pid)] : 1.0f;
+        int i = int(tid & 31u);
+        device float4 *dst4 = (device float4 *)dst;
+        threadgroup float4 *gate4 = (threadgroup float4 *)src_gate;
+        threadgroup float4 *up4 = (threadgroup float4 *)src_up;
+        for (; i < nr0 / 4; i += 32) {
+            float4 g = gate4[i];
+            dst4[i] = ((g / (float4(1.0f) + exp(-g))) * up4[i]) * scale;
+        }
+        i = 4 * (nr0 / 4) + int(tid & 31u);
+        for (; i < nr0; i += 32) {
+            float g = src_gate[i];
+            dst[i] = ((g / (1.0f + exp(-g))) * src_up[i]) * scale;
+        }
+    }
+}
+
+/* Metal 4 MPP mapped prefill down: shmem = 8192 B */
+template<uint TYPE>
+kernel void qw3_q4_moe_down_mapped_mpp_id(
+    constant qw3_moe_prefill_batch_args &args [[buffer(0)]],
+    device const uchar *weights [[buffer(1)]],
+    device const float *mid [[buffer(2)]],
+    device float *down_slots [[buffer(3)]],
+    device const uint *counts [[buffer(4)]],
+    device const int *pair_ids [[buffer(5)]],
+    device const float *router_weights [[buffer(6)]],
+    device const uint *block_ids [[buffer(7)]],
+    device const ushort *grid16 [[buffer(8)]],
+    device const uchar *signs [[buffer(9)]],
+    device const uchar *iq3s_kgrid [[buffer(10)]],
+    threadgroup char *shmem [[threadgroup(0)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half *sa  = (threadgroup half *)shmem;
+    threadgroup half *sb  = (threadgroup half *)(shmem + 4096);
+    threadgroup float *sc = (threadgroup float *)shmem;
+    constexpr int NR0 = 64;
+    constexpr int NR1 = 32;
+    constexpr int NK  = 32;
+    constexpr int NL1 = NK / 8;
+    uint r0u = group.y * NR0;
+    uint expert = group.z;
+    uint r1u = group.x * NR1;
+    if (args.compact_blocks != 0u) {
+        uint block = block_ids[group.x];
+        expert = block & 255u;
+        r1u = block >> 8u;
+    }
+    uint count = counts[expert];
+    if (r0u >= args.n_embd || r1u >= count) return;
+    int nr0 = int(min(uint(NR0), args.n_embd - r0u));
+    int nr1 = int(min(uint(NR1), count - r1u));
+    const int lr0 = min(int(tid & 63u), nr0 - 1);
+    const int lr1 = min(int(tid) / NL1, nr1 - 1);
+    const uint row = r0u + uint(lr0);
+    const uint map_base = expert * args.n_tokens + r1u;
+    auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa, dextents<int32_t, 2>(NK, NR0));
+    auto tB = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sb, dextents<int32_t, 2>(NR1, NK));
+    matmul2d<matmul2d_descriptor(NR1, NR0, NK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroups<4>> mm;
+    auto cT = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    device const uchar *wrow = weights + uint64_t(expert) * uint64_t(args.down_expert_bytes)
+                             + uint64_t(row) * uint64_t(args.down_row_bytes);
+    threadgroup half4 *sa4 = (threadgroup half4 *)(sa + int(tid) * NK);
+    const int pid_b = pair_ids[map_base + uint(lr1)];
+    device const float *hidden_base = mid + uint64_t(uint(pid_b)) * uint64_t(args.n_ff) + uint64_t((uint(tid) & 3u) * 8u);
+    threadgroup half4 *sb4 = (threadgroup half4 *)(sb + NK * (int(tid) >> 2) + 8 * (int(tid) & 3));
+    for (uint loop_k = 0u; loop_k < args.n_ff; loop_k += NK) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 64u) {
+            qw3_q4_dequant_32_sa4<TYPE>(wrow, loop_k, grid16, signs, iq3s_kgrid, sa4);
+        }
+        device const float4 *h4 = (device const float4 *)(hidden_base + uint64_t(loop_k));
+        sb4[0] = half4(h4[0]);
+        sb4[1] = half4(h4[1]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto sA = tA.slice(0, 0);
+        auto sB = tB.slice(0, 0);
+        mm.run(sB, sA, cT);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto tC = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc, dextents<int32_t, 2>(NR0, NR1));
+    cT.store(tC);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (short j = short(sgitg); j < nr1; j += 4) {
+        int pid = pair_ids[map_base + uint(j)];
+        device float *dst = down_slots + uint64_t(uint(pid)) * uint64_t(args.n_embd) + uint64_t(r0u);
+        threadgroup float *src = sc + int(j) * NR0;
+        float scale = args.mid_preweighted != 0u ? 1.0f : router_weights[uint(pid)];
+        int i = int(tid & 31u);
+        device float4 *dst4 = (device float4 *)dst;
+        threadgroup float4 *src4 = (threadgroup float4 *)src;
+        for (; i < nr0 / 4; i += 32) dst4[i] = src4[i] * scale;
+        i = 4 * (nr0 / 4) + int(tid & 31u);
+        for (; i < nr0; i += 32) dst[i] = src[i] * scale;
+    }
+}
+#endif
+
+#ifdef QW3_METAL_HAS_TENSOR
+#define QW3_INST_Q4_MOE_MPP(T) \
+    template [[host_name("qw3_q4_moe_gu_mpp_t" #T)]] kernel void qw3_q4_moe_gate_up_swiglu_mapped_mpp_id<T##u>( \
+        constant qw3_moe_prefill_batch_args &, device const uchar *, device const uchar *, device const float *, device float *, \
+        device const uint *, device const int *, device const uint *, device const float *, \
+        device const ushort *, device const uchar *, device const uchar *, threadgroup char *, uint3, ushort, ushort); \
+    template [[host_name("qw3_q4_moe_dn_mpp_t" #T)]] kernel void qw3_q4_moe_down_mapped_mpp_id<T##u>( \
+        constant qw3_moe_prefill_batch_args &, device const uchar *, device const float *, device float *, \
+        device const uint *, device const int *, device const float *, device const uint *, \
+        device const ushort *, device const uchar *, device const uchar *, threadgroup char *, uint3, ushort, ushort);
+#else
+#define QW3_INST_Q4_MOE_MPP(T)
+#endif
+
+#define QW3_INST_Q4_MOE(T) \
+    template [[host_name("qw3_q4_moe_gu_t" #T)]] kernel void qw3_q4_moe_gate_up_swiglu_id<T##u>( \
+        constant qw3_moe_batch_args &, device const uchar *, device const uchar *, device const float *, device float *, \
+        constant int *, device const ushort *, device const uchar *, device const uchar *, uint, ushort, ushort); \
+    template [[host_name("qw3_q4_moe_dn_t" #T)]] kernel void qw3_q4_moe_down_reduce_id<T##u>( \
+        constant qw3_moe_batch_args &, device const uchar *, device const float *, device float *, \
+        constant int *, constant float *, device const ushort *, device const uchar *, device const uchar *, threadgroup float *, uint, ushort, ushort, ushort); \
+    template [[host_name("qw3_q4_moe_gu_pf_t" #T)]] kernel void qw3_q4_moe_gate_up_swiglu_prefill_id<T##u>( \
+        constant qw3_moe_prefill_batch_args &, device const uchar *, device const uchar *, device const float *, device float *, \
+        constant int *, device const ushort *, device const uchar *, device const uchar *, uint, ushort, ushort); \
+    template [[host_name("qw3_q4_moe_dn_pf_t" #T)]] kernel void qw3_q4_moe_down_prefill_reduce_id<T##u>( \
+        constant qw3_moe_prefill_batch_args &, device const uchar *, device const float *, device float *, \
+        constant int *, constant float *, device const ushort *, device const uchar *, device const uchar *, threadgroup float *, uint, ushort, ushort, ushort); \
+    QW3_INST_Q4_MOE_MPP(T)
+
+QW3_INST_Q4_MOE(16)
+QW3_INST_Q4_MOE(17)
+QW3_INST_Q4_MOE(18)
+QW3_INST_Q4_MOE(19)
+QW3_INST_Q4_MOE(21)
+QW3_INST_Q4_MOE(22)
+QW3_INST_Q4_MOE(29)

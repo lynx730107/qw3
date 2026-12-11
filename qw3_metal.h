@@ -384,6 +384,14 @@ int qw3_metal_session_batch_matmul_q8_0_scratch_to_scratch(
 int qw3_metal_session_batch_matmul_q8_0_scratch_to_x1(
     qw3_metal_session *s, uint64_t tensor_offset, uint32_t n_tokens,
     uint32_t n_in, uint32_t n_out, uint32_t in_offset, uint32_t in_stride);
+int qw3_metal_session_batch_matmul_quant_x1_to_scratch_strided(
+    qw3_metal_session *s, uint64_t tensor_offset, uint32_t tensor_type,
+    uint32_t n_tokens, uint32_t n_in, uint32_t n_out, uint32_t out_offset,
+    uint32_t out_stride);
+int qw3_metal_session_batch_matmul_quant_scratch_to_x1_strided(
+    qw3_metal_session *s, uint64_t tensor_offset, uint32_t tensor_type,
+    uint32_t n_tokens, uint32_t n_in, uint32_t n_out, uint32_t in_offset,
+    uint32_t in_stride);
 int qw3_metal_session_batch_matmul_f32_x0_to_x1(qw3_metal_session *s,
                                                 uint64_t tensor_offset,
                                                 uint32_t n_tokens,
@@ -824,9 +832,23 @@ int qw3_metal_session_q4_ple_layer(qw3_metal_session *s,
                                    uint64_t norm_query_offset,
                                    uint64_t norm_conv_offset,
                                    uint64_t conv_w_offset,
+                                   int conv_is_bf16,
                                    uint32_t n_tokens, uint32_t n_embd,
                                    uint32_t hc, uint32_t conv_k,
                                    uint32_t dilation, float eps);
+int qw3_metal_session_q4_hc_mix_ex(qw3_metal_session *s,
+                                   uint64_t norm_offset,
+                                   uint64_t down_inject_offset,
+                                   uint64_t down_offset,
+                                   uint64_t inject_offset,
+                                   uint64_t up_offset,
+                                   int has_down_inject,
+                                   int has_inject,
+                                   int weights_bf16,
+                                   int skip_norm,
+                                   uint32_t n_tokens, uint32_t n_embd,
+                                   uint32_t hc, uint32_t hc_lr, float eps,
+                                   int to_batch_x1);
 int qw3_metal_session_q4_hc_mix(qw3_metal_session *s,
                                 uint64_t norm_offset,
                                 uint64_t down_inject_offset,

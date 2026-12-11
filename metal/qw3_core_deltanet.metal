@@ -1556,6 +1556,7 @@ struct qw3_q4_ple_args {
     uint stride_val;
     uint stride_gated;
     float eps;
+    uint conv_bf16;
 };
 
 kernel void qw3_q4_ple_gate_value(constant qw3_q4_ple_args &args,
@@ -1596,7 +1597,7 @@ kernel void qw3_q4_ple_gate_value(constant qw3_q4_ple_args &args,
 }
 
 kernel void qw3_q4_ple_conv1d_add(constant qw3_q4_ple_args &args,
-                                  device const half *conv_w,
+                                  device const ushort *conv_w,
                                   device const float *gated,
                                   device const float *norm_conv,
                                   device float *conv_state,
@@ -1608,18 +1609,23 @@ kernel void qw3_q4_ple_conv1d_add(constant qw3_q4_ple_args &args,
     uint dil = args.dilation;
     uint hist = (K - 1u) * dil;
     device float *st = conv_state + uint64_t(ch) * uint64_t(hist);
-    device const half *wc = conv_w + uint64_t(ch) * uint64_t(K);
-    float w0 = float(wc[0]);
-    float w1 = (K > 1u) ? float(wc[1]) : 0.0f;
-    float w2 = (K > 2u) ? float(wc[2]) : 0.0f;
-    float w3 = (K > 3u) ? float(wc[3]) : 0.0f;
+    device const ushort *wc = conv_w + uint64_t(ch) * uint64_t(K);
+    const bool is_bf16 = args.conv_bf16 != 0u;
+    float w0 = is_bf16 ? as_type<float>(uint(wc[0]) << 16u) : float(as_type<half>(wc[0]));
+    float w1 = (K > 1u) ? (is_bf16 ? as_type<float>(uint(wc[1]) << 16u) : float(as_type<half>(wc[1]))) : 0.0f;
+    float w2 = (K > 2u) ? (is_bf16 ? as_type<float>(uint(wc[2]) << 16u) : float(as_type<half>(wc[2]))) : 0.0f;
+    float w3 = (K > 3u) ? (is_bf16 ? as_type<float>(uint(wc[3]) << 16u) : float(as_type<half>(wc[3]))) : 0.0f;
     for (uint t = 0u; t < args.n_tokens; t++) {
         float xcur = norm_conv[uint64_t(t) * uint64_t(args.stride_gated) + uint64_t(ch)];
-        float sum = xcur * ((K == 4u) ? w3 : float(wc[K - 1u]));
+        float wlast = (K == 4u) ? w3 : (is_bf16 ? as_type<float>(uint(wc[K - 1u]) << 16u) : float(as_type<half>(wc[K - 1u])));
+        float sum = xcur * wlast;
         if (K == 4u) {
             sum += st[0u] * w0 + st[dil] * w1 + st[2u * dil] * w2;
         } else {
-            for (uint k = 0u; k + 1u < K; k++) sum += st[k * dil] * float(wc[k]);
+            for (uint k = 0u; k + 1u < K; k++) {
+                float wk = is_bf16 ? as_type<float>(uint(wc[k]) << 16u) : float(as_type<half>(wc[k]));
+                sum += st[k * dil] * wk;
+            }
         }
         for (uint i = 0u; i + 1u < hist; i++) st[i] = st[i + 1u];
         if (hist > 0u) st[hist - 1u] = xcur;
