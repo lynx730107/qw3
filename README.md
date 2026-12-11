@@ -15,7 +15,7 @@ and numerical validation.
 
 | Model | Validated GGUF | Backend & Highlights |
 | :--- | :--- | :--- |
-| **Qwen4-35B-A3B** (`qwen4exp` Hybrid DeltaNet/GQA/QSA MoE + PLE) | `Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf` (+ `00002-of-00002.gguf` 10.73 GiB CPU-only Engram/PLE) | Dynamic VRAM fit + `MTLResidencySet` + 2-layer Accelerate AMX/NEON CPU-MoE, Metal 4 NAX/MPP prefill (incl. partial-N & F32/BF16), fused HC & coalesced `cache64` sigmoid DeltaNet, Split-K/tiled QSA sparse attention (`>2051` tok), native Qwen4 chat/tool template (control tokens, `<tool_call>` format), q8_0 Metal KV cache |
+| **Qwen4-35B-A3B** (`qwen4exp` Hybrid DeltaNet/GQA/QSA MoE + PLE) | `Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf`, `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` (+ `00002-of-00002.gguf` 10.73 GiB Engram/PLE) | Dynamic VRAM fit + `MTLResidencySet` (40/40 GPU MoE layers on GSQ-RCO; 2-layer Accelerate AMX/NEON CPU-MoE on UD-Q3_K_XL), SSD-streamed PLE with bounded 216 MiB row cache, Metal 4 NAX/MPP prefill (incl. NR1=16/32 MoE tiles & F32/BF16 MPP), fused HC & coalesced `cache64` sigmoid DeltaNet, Split-K/tiled QSA sparse attention (`>2051` tok), native Qwen4 chat/tool template, q8_0 Metal KV cache |
 | **Inkling 2 Mini** (26.4B looped MoE) | `Inkling-2-Mini-UD-Q3_K_XL.gguf` | Metal 4 / NAX prefill (4-bucket direct-tensor MoE, batch 1024 default), zero-sync GPU-indexed MoE decode, FP16 KV, zero env vars |
 | **Inkling 2 Mini Vision** (`inkling2v`) | `mmproj-Inkling-2-Mini-F16.gguf` | Native Metal ViT (`metal/qw3_vision.metal`) + `ImageIO`/`CoreGraphics`, 2D RoPE, `simdgroup_matrix` FlashAttention, LRU cache |
 | **Qwen3.6 35B-A3B** (Hybrid DeltaNet/GQA MoE) | `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` | Full Metal offload, FP16 KV, ~633 tok/s warmed `pp4096` prefill |
@@ -143,6 +143,23 @@ PLE shard CPU-only `mmap`, 0 OOM, 0 swapouts) vs `llama.cpp` (`b12992` / `v1.1.1
 End-to-end verification on M5 24 GB: 2,271-token QSA needle retrieval (`HYPERION-42`)
 at **611.1 tok/s** prefill / **29.2 tok/s** decode, and `start-qwen4-agent.sh --ctx 32768`
 tool-calling turns at **486–546 tok/s** prefill (0 swapouts).
+
+### Qwen4-35B-A3B (`Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`)
+
+Measured December 11, 2026 with `qw3-bench --metal --llama-style -r 3` (auto VRAM
+fit: `13.06 GiB` GPU weights with `MTLResidencySet`, **40/40 MoE layers on GPU**,
+`0` CPU-MoE layers, 10.73 GiB PLE shard streamed from SSD with 216 MiB row cache,
+0 OOM, 0 swapouts):
+
+| Workload | `qw3` Metal 4 | vs `UD-Q3_K_XL` |
+| :--- | ---: | ---: |
+| Prefill `pp128`, depth 0 (`ctx=4096`, FP16 KV) | **540.11 tok/s** | — |
+| Prefill `pp512`, depth 0 (`ctx=4096`, FP16 KV) | **774.60 tok/s** | **+9.4%** |
+| Decode `tg64`, depth 0 (`ctx=4096`, FP16 KV) | **41.39 tok/s** | **+17.0%** |
+| Prefill `pp512`, depth 2,048 (QSA sparse, FP16 KV) | **675.94 tok/s** | **+14.8%** |
+| Decode `tg64`, depth 2,048 (QSA sparse, FP16 KV) | **38.41 tok/s** | **+13.7%** |
+| Prefill `pp512`, depth 0 (`ctx=131072`, `--kv-q8`, 1,420 MiB KV+DN) | **647.03 tok/s** | 0 CPU-MoE, 0 OOM |
+| Decode `tg64`, depth 0 (`ctx=131072`, `--kv-q8`, 1,420 MiB KV+DN) | **40.62 tok/s** | 0 CPU-MoE, 0 OOM |
 
 ### Inkling 2 Mini (`Inkling-2-Mini-UD-Q3_K_XL.gguf`, FP16 KV)
 
